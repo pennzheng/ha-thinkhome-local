@@ -63,6 +63,8 @@ def build_diagnostics_payload(runtime: Any, entry: ConfigEntry) -> dict[str, Any
                 "dimmer_channels": sorted(term.dimmer_channels),
                 "rgbw_routes": sorted(term.rgbw_routes),
                 "ac_routes": sorted(term.ac_routes),
+                "ac_routes_last_session": sorted(st.ac_session_routes.get(tid, ())),
+                "ac_last_da_report": st.ac_da_reports.get(tid),
                 "floor_routes": sorted(term.floor_routes),
                 "fresh_air_routes": sorted(term.fresh_air_routes),
                 "music_routes": sorted(term.music_routes),
@@ -74,18 +76,11 @@ def build_diagnostics_payload(runtime: Any, entry: ConfigEntry) -> dict[str, Any
 
     ac_zones_out: list[dict[str, Any]] = []
     for (tid, route), zone in sorted(st.ac_zones.items()):
-        has_real_data = (
-            (zone.room_temp_c is not None and zone.room_temp_c > 0)
-            or (zone.target_temp_c is not None and zone.target_temp_c > 0)
-            or zone.online is True
-            or zone.power_on is True
-            or (zone.mode is not None and zone.mode > 0)
-        )
         ac_zones_out.append(
             {
                 "tid": _mask_tid(tid),
                 "route": route,
-                "passes_entity_filter": has_real_data,
+                "passes_entity_filter": (tid, route) in st.known_ac_routes,
                 **asdict(zone),
             }
         )
@@ -159,14 +154,20 @@ def build_diagnostics_payload(runtime: Any, entry: ConfigEntry) -> dict[str, Any
             "rx_frame_count": st.rx_frame_count,
             "rx_cmd90_count": st.rx_cmd90_count,
             "heartbeat_count": st.heartbeat_count,
+            "heartbeat_sessions": client.heartbeat_diagnostics(),
+            "seconds_since_heartbeat": client.heartbeat_age,
+            "silent_seconds": client.silent_seconds,
+            "control_reconnects": client.control_reconnects,
             "ip_migration_count": client.ip_migration_count,
             "read_timeout_s": client.read_timeout,
             "gateway_time": st.gateway_time,
             "last_time_sync_iso": st.last_time_sync_iso,
             "time_sync_count": st.time_sync_count,
+            **st.clock_diagnostics(),
         },
         "terminals": terminals_out,
         "ac_zones": ac_zones_out,
+        "ac_scan": client.ac_scan.snapshot() if client.ac_scan else None,
         "floor_zones": floor_zones_out,
         "env_sensors": env_sensors_out,
         "raw_devices": raw_devices_out,

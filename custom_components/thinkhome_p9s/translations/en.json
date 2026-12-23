@@ -49,7 +49,8 @@
         "description": "All discovered lighting (P8C), breakers (P9C), central AC (P9X-KT), floor heating (P9X-DN), and motorized curtains (P9X-CL) are controllable by default. Devices are dynamically fetched from P9S on every connection.",
         "data": {
           "read_only": "Global read-only observation mode (block all control writes)",
-          "rescan_now": "Trigger an immediate fresh P9S RS-485 bus discovery pass"
+          "rescan_now": "Trigger an immediate fresh P9S RS-485 bus discovery pass",
+          "ac_scan_once": "Observe AC zones once (reconnect this gateway and extend discovery to 90 seconds, no pairing)"
         }
       }
     }

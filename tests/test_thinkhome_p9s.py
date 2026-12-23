@@ -1,4 +1,4 @@
-"""Automated unit & offline E2E test suite for ThinkHome P9S Local (v0.7.3).
+"""Automated unit & offline E2E test suite for ThinkHome P9S Local (v0.7.4b1).
 
 Runs with pure Python standard library (unittest) — no Home Assistant installation
 and no TCP port binding required (uses socket.socketpair for sandbox-friendly E2E).
@@ -34,6 +34,8 @@ def _install_ha_stubs() -> None:
         return m
 
     mkmod("homeassistant")
+    from datetime import datetime
+    mkmod("homeassistant.util").dt = types.SimpleNamespace(now=datetime.now)
     ha_const = mkmod("homeassistant.const")
     ha_const.ATTR_TEMPERATURE = "temperature"
     ha_const.CONF_HOST = "host"
@@ -159,6 +161,17 @@ def _install_ha_stubs() -> None:
 
     ha_light.ColorMode = ColorMode
     ha_light.LightEntity = LightEntity
+
+    ha_number = mkmod("homeassistant.components.number")
+
+    class NumberMode(str, Enum):
+        SLIDER = "slider"
+
+    class NumberEntity(Entity):
+        pass
+
+    ha_number.NumberMode = NumberMode
+    ha_number.NumberEntity = NumberEntity
 
     ha_sw = mkmod("homeassistant.components.switch")
 
@@ -363,6 +376,7 @@ from custom_components.thinkhome_p9s.protocol import (  # noqa: E402
     build_cmd10_curtain,
     build_cmd10_floor_heat,
     build_cmd10_single_power,
+    build_cmd06_heartbeat_ack,
     build_cmd16_heartbeat_ack,
     build_cmdfe_discovery,
     parse_udp1011_beacon,
@@ -389,6 +403,8 @@ class InMemoryMockP9S:
         self.discovery_closed_cleanly = False
         self.present: set[str] = set()
         self.hb_acks_received = 0
+        self.heartbeat_frames: list[bytes] = []
+        self.login_count = 0
         self.cmd10_received: list[tuple[str, int, int]] = []
         self.connections_accepted = 0
         self._writers: list[asyncio.StreamWriter] = []
@@ -469,6 +485,7 @@ class InMemoryMockP9S:
                                 self.discovery_flag = False
                                 self.discovery_closed_cleanly = True
                     elif frame.cmd == 0x05 and frame.data == b"\x01":
+                        self.login_count += 1
                         self.logged_in = True
                         self.present.clear()
                         writer.write(build_5a(0, 0xFE, bytes.fromhex(self.coord_id + "0000001F")))
@@ -521,7 +538,9 @@ class InMemoryMockP9S:
                                             + bytes((rt, 0x00, 0x00, 0x60, 20 + rt)),
                                         )
                                     )
-                    elif frame.cmd == 0x16 and frame.data == b"\xe9":
+                    elif ((frame.cmd == 0x16 and frame.data in (b"", b"\xe9"))
+                          or (frame.cmd == 0x06 and frame.data == b"\xf9")):
+                        self.heartbeat_frames.append(frame.raw)
                         self.hb_acks_received += 1
                     elif frame.cmd == 0x10 and len(frame.data) == 22:
                         tid = frame.data[1:9].hex().upper()
@@ -596,6 +615,8 @@ class TestProtocolCodecs(unittest.TestCase):
         self.assertEqual(build_cmd02_challenge(seq=1).hex(), "5aa5010702010203040506e85bb5")
         self.assertEqual(build_cmd05_login_ok(seq=2).hex(), "5aa502020501f95bb5")
         self.assertEqual(build_cmd16_heartbeat_ack(seq=8).hex(), "5aa5080216e9005bb5")
+        self.assertEqual(build_cmd16_heartbeat_ack(8, short=True).hex(), "5aa5080116e95bb5")
+        self.assertEqual(build_cmd06_heartbeat_ack(8).hex(), "5aa5080206f9005bb5")
 
         f_bind = parser.feed(build_cmd0a_bind(p8c, seq=4))[0]
         self.assertEqual(f_bind.cmd, 0x0A)
@@ -753,11 +774,13 @@ class TestPureLiveDynamicDiscoveryAndControl(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self) -> None:
         await self.mock.stop()
 
-    async def test_floor_unlock_button_only_controls_selected_zone(self):
-        from unittest.mock import patch
-        from custom_components.thinkhome_p9s import DOMAIN, ThinkHomeRuntime, button
-        from homeassistant.exceptions import HomeAssistantError
+    @staticmethod
+    async def _wait_until(predicate, timeout=4):
+        async with asyncio.timeout(timeout):
+            while not predicate():
+                await asyncio.sleep(0.005)
 
+    async def _connected_client(self):
         client = P9SClient(
             "192.0.2.44", expected_coord_id=self.gateway_coord, connection_factory=self.mock.connect,
             post_login_wait=0.03, bind_interval=0.01, reconnect_delays=(0.04,),
@@ -765,9 +788,347 @@ class TestPureLiveDynamicDiscoveryAndControl(unittest.IsolatedAsyncioTestCase):
         )
         self.addAsyncCleanup(client.stop)
         await client.start()
-        async with asyncio.timeout(3):
-            while not (client.state.ready and self.mock.discovery_closed_cleanly):
-                await asyncio.sleep(0.005)
+        await self._wait_until(lambda: client.state.ready and self.mock.discovery_closed_cleanly, timeout=3)
+        return client
+
+    async def test_auth_coalesced_heartbeat_is_not_discarded(self):
+        from unittest.mock import AsyncMock
+
+        coord = bytes.fromhex(self.gateway_coord)
+        client = P9SClient("192.0.2.44", expected_coord_id=self.gateway_coord)
+        client._send_raw = AsyncMock()
+        reader = asyncio.StreamReader()
+        beat = build_5a(0, 4, coord)
+        reader.feed_data(build_5a(0, 3, coord + b"\x02\x75") + beat)
+        self.assertTrue(await client._pump_for(reader, StreamParser5A(), 1, stop_on_cmd=3))
+        self.assertEqual(client.state.heartbeat_count, 1)
+        client._send_raw.assert_awaited_once_with(build_cmd16_heartbeat_ack(1))
+
+    async def test_auth_ignores_unverified_and_wrong_gateway_heartbeats(self):
+        from unittest.mock import AsyncMock
+
+        client = P9SClient("192.0.2.44", expected_coord_id=self.gateway_coord)
+        client._send_raw = AsyncMock()
+        reader = asyncio.StreamReader()
+        other = bytes.fromhex("FFFFFFFFFFFFFFFF")
+        beat = build_5a(0, 4, other)
+        reader.feed_data(beat + build_5a(0, 3, other + b"\x02\x75") + beat)
+        await client._pump_for(reader, StreamParser5A(), 1, stop_on_cmd=3)
+        client._send_raw.assert_not_awaited()
+        self.assertEqual(client.state.heartbeat_count, 0)
+
+    async def test_legacy_heartbeat_setting_ignored_and_session_diagnostics(self):
+        from custom_components.thinkhome_p9s import DOMAIN, ThinkHomeRuntime, _async_update_listener
+        from custom_components.thinkhome_p9s.diagnostics import build_diagnostics_payload
+
+        client = await self._connected_client()
+        runtime = ThinkHomeRuntime(client, self.gateway_coord)
+        hass = types.SimpleNamespace(data={DOMAIN: {"test": runtime}})
+        entry = types.SimpleNamespace(entry_id="test", options={})
+        writer = self.mock._writers[0]
+        beat = build_5a(0, 4, bytes.fromhex(self.gateway_coord))
+        for i, short in enumerate([False, True, False], 1):
+            entry.options["short_heartbeat"] = short
+            await _async_update_listener(hass, entry)
+            writer.write(beat[:3])
+            await writer.drain()
+            await asyncio.sleep(0)
+            writer.write(beat[3:] + beat)
+            await writer.drain()
+            await self._wait_until(lambda: self.mock.hb_acks_received >= i * 2, timeout=1)
+            for frame in self.mock.heartbeat_frames[-2:]:
+                self.assertEqual(frame, build_cmd16_heartbeat_ack(frame[2]))
+        self.assertEqual(self.mock.connections_accepted, 1)
+        self.assertFalse(self.mock.cmd10_received)
+        diag = build_diagnostics_payload(runtime, entry)["gateway"]["heartbeat_sessions"]
+        self.assertFalse(diag["short_heartbeat"])
+        current = diag["current"]
+        self.assertEqual(current["heartbeat_rx"], 6)
+        self.assertEqual(current["normal_writes"], 6)
+        self.assertEqual(current["short_writes"], 0)
+        self.assertIsNotNone(current["discovery_closed_s"])
+        self.assertIsNone(current["last_clock_write_s"])
+        self.assertNotIn(self.gateway_coord, str(diag))
+        await client.async_trigger_rescan()
+        await self._wait_until(lambda: self.mock.connections_accepted >= 2 and client.state.ready, timeout=2)
+        diag = client.heartbeat_diagnostics()
+        self.assertEqual(diag["current"]["heartbeat_rx"], 0)
+        self.assertEqual(diag["recent"][-1]["result"], "rescan")
+        self.assertEqual(diag["recent"][-1]["heartbeat_rx"], 6)
+
+    async def test_adaptive_heartbeat_across_real_session_boundaries(self):
+        from unittest.mock import patch
+        from custom_components.thinkhome_p9s import client as mod
+
+        client = P9SClient(
+            "192.0.2.44", expected_coord_id=self.gateway_coord, connection_factory=self.mock.connect,
+            post_login_wait=0.01, bind_interval=0.001, reconnect_delays=(0.02,),
+            discovery_window=0.02, read_timeout=0.25,
+        )
+        events = []
+        client.add_event_listener(events.append)
+        beat = build_5a(0, 4, bytes.fromhex(self.gateway_coord))
+
+        # Only advance measurement timestamps. The socket timeouts run on asyncio.
+        with patch.object(mod, "monotonic", return_value=1000.0) as clock:
+            await client.start()
+            try:
+                for n in range(3):
+                    await self._wait_until(
+                        lambda: self.mock.connections_accepted == n + 1 and client.state.ready
+                        and client.heartbeat_diagnostics()["current"]["discovery_closed_s"] is not None
+                    )
+                    self.assertEqual(client.heartbeat_diagnostics()["mode"], "trial" if n == 2 else "normal")
+                    base = clock.return_value
+                    writer = self.mock._writers[-1]
+                    for offset in ([20, 40, 65] if n < 2 else [20, 40, 65, 85, 105, 125]):
+                        clock.return_value = base + offset
+                        count = self.mock.hb_acks_received
+                        writer.write(beat)
+                        await writer.drain()
+                        await self._wait_until(lambda: self.mock.hb_acks_received > count)
+                        frame = self.mock.heartbeat_frames[-1]
+                        self.assertEqual(frame, build_cmd16_heartbeat_ack(frame[2], short=n == 2))
+                        if n == 2 and offset < 125:
+                            self.assertEqual(client.heartbeat_diagnostics()["mode"], "trial")
+                    clock.return_value += 48
+                self.assertEqual(self.mock.hb_acks_received, 12)
+                self.assertEqual(client.heartbeat_diagnostics()["mode"], "short")
+                self.assertEqual([e for e in events if e["type"] == "heartbeat_preference"],
+                                 [{"type": "heartbeat_preference", "short": True}])
+                self.assertEqual(self.mock.connections_accepted, 3)
+                self.assertFalse(self.mock.cmd10_received)
+                await client.async_trigger_rescan()
+                await self._wait_until(lambda: self.mock.connections_accepted == 4 and client.state.ready)
+                self.assertEqual(client.heartbeat_diagnostics()["current"]["initial_mode"], "short")
+            finally:
+                await client.stop()
+
+    async def test_cmd06_after_repeated_three_beat_timeouts(self):
+        from unittest.mock import patch
+        from custom_components.thinkhome_p9s import client as mod
+
+        client = P9SClient(
+            "192.0.2.44", expected_coord_id=self.gateway_coord, connection_factory=self.mock.connect,
+            post_login_wait=0.01, bind_interval=0.001, reconnect_delays=(0.02,),
+            discovery_window=0.02, read_timeout=0.30,
+        )
+        beat = build_5a(0, 4, bytes.fromhex(self.gateway_coord))
+        events = []
+        client.add_event_listener(events.append)
+
+        with patch.object(mod, "monotonic", return_value=1000.0) as clock:
+            await client.start()
+            try:
+                count = 0
+                for n, mode in enumerate(("normal", "normal", "trial", "cmd06_trial"), 1):
+                    await self._wait_until(
+                        lambda: self.mock.connections_accepted == n and client.state.ready
+                        and client.heartbeat_diagnostics()["current"]["discovery_closed_s"] is not None
+                    )
+                    self.assertEqual(client.heartbeat_diagnostics()["mode"], mode)
+                    writer = self.mock._writers[-1]
+                    base = clock.return_value
+                    for offset in ([20, 40, 65] if n < 4 else [20, 40, 65, 85, 105, 125, 145]):
+                        clock.return_value = base + offset
+                        writer.write(beat)
+                        await writer.drain()
+                        count += 1
+                        await self._wait_until(lambda: self.mock.hb_acks_received >= count)
+                        frame = self.mock.heartbeat_frames[-1]
+                        expected = (build_cmd06_heartbeat_ack(frame[2]) if n == 4 else
+                                    build_cmd16_heartbeat_ack(frame[2], short=n == 3))
+                        self.assertEqual(frame, expected)
+                        if n == 4:
+                            self.assertEqual(client.heartbeat_diagnostics()["mode"],
+                                             "cmd06" if offset >= 125 else "cmd06_trial")
+                    if n < 4:
+                        clock.return_value += 48
+                self.assertIn(self.tid_ac, self.mock.present)
+                writer.write(build_5a(0, 0x90, bytes.fromhex(self.tid_ac + "FFFE01811500000200006019")))
+                await writer.drain()
+                await self._wait_until(lambda: client.state.ac_zones[(self.tid_ac, 2)].room_temp_c == 25)
+                diag = client.heartbeat_diagnostics()
+                self.assertFalse(diag["short_heartbeat"])
+                self.assertEqual(diag["current"]["cmd06_writes"], 7)
+                self.assertEqual(diag["current"]["last_ac_status_s"], 145)
+                self.assertEqual(self.mock.hb_acks_received, 16)
+                self.assertEqual(self.mock.login_count, 4)
+                self.assertFalse(self.mock.cmd10_received)
+                self.assertFalse([e for e in events if e["type"] == "heartbeat_preference"])
+                clock.return_value += 48
+                await self._wait_until(lambda: client.heartbeat_diagnostics()["mode"] == "normal")
+                self.assertEqual(client.heartbeat_diagnostics()["cooldown_s"], 1800)
+            finally:
+                await client.stop()
+
+    async def test_adaptive_heartbeat_filters_and_cooldown(self):
+        from dataclasses import replace
+        from unittest.mock import patch
+        from custom_components.thinkhome_p9s import client as mod
+
+        stall = mod._HeartbeatSession(
+            started=0, ready=1, received=3, normal_writes=3, first_beat=21, last_beat=66,
+            last_rx=66, closed_discovery=46, outcome="read_timeout",
+        )
+        client = P9SClient("192.0.2.1")
+        other = P9SClient("192.0.2.2")
+        finish = client._finish_heartbeat_session
+        for change in ({"outcome": "ConnectionResetError"}, {"outcome": "control_reconnect"},
+                       {"outcome": "rescan"}, {"outcome": "peer_closed"}, {"last_clock": 45},
+                       {"last_rx": 88}, {"ignored": 1}, {"received": 4}, {"normal_writes": 2},
+                       {"closed_discovery": None}, {"ready": None}, {"first_beat": 65}):
+            finish(stall)
+            finish(replace(stall, **change))
+            self.assertEqual(client.heartbeat_diagnostics()["mode"], "normal", change)
+            self.assertEqual(client.heartbeat_diagnostics()["consecutive_stalls"], 0, change)
+        with patch.object(mod, "monotonic", return_value=5000) as clock:
+            finish(stall)
+            finish(stall)
+            self.assertEqual(client.heartbeat_diagnostics()["mode"], "trial")
+            self.assertEqual(other.heartbeat_diagnostics()["mode"], "normal")
+            trial = replace(stall, mode="trial", normal_writes=0, short_writes=3)
+            finish(replace(trial, outcome="rescan"))
+            self.assertEqual(client.heartbeat_diagnostics()["mode"], "trial")
+            finish(trial)
+            self.assertEqual(client.heartbeat_diagnostics()["mode"], "cmd06_trial")
+            finish(replace(trial, mode="cmd06_trial", short_writes=0, cmd06_writes=3))
+            self.assertEqual(client.heartbeat_diagnostics()["cooldown_s"], 1800)
+            finish(stall)
+            finish(stall)
+            self.assertEqual(client.heartbeat_diagnostics()["mode"], "normal")
+            clock.return_value += 1801
+            finish(stall)
+            finish(stall)
+            self.assertEqual(client.heartbeat_diagnostics()["mode"], "trial")
+            finish(replace(trial, outcome="ConnectionResetError"))
+            self.assertEqual(client.heartbeat_diagnostics()["mode"], "normal")
+
+    async def test_learned_heartbeat_survives_reload_only_for_same_gateway(self):
+        from unittest.mock import AsyncMock, patch
+        from custom_components import thinkhome_p9s as pkg
+        from custom_components.thinkhome_p9s.config_flow import ThinkHomeP9SOptionsFlow
+
+        updates = []
+
+        def update(entry, *, data):
+            updates.append(data)
+            entry.data = data
+
+        entry = types.SimpleNamespace(
+            data={"host": "192.0.2.1", "coord_id": self.gateway_coord}, entry_id="a",
+            options={"short_heartbeat": True}, async_on_unload=lambda fn: None,
+            add_update_listener=lambda fn: None,
+        )
+        hass = types.SimpleNamespace(
+            data={}, bus=types.SimpleNamespace(async_listen_once=lambda *args: None),
+            config_entries=types.SimpleNamespace(async_update_entry=update, async_forward_entry_setups=AsyncMock()),
+        )
+        flow = ThinkHomeP9SOptionsFlow(entry)
+        with patch.object(flow, "async_show_form", side_effect=lambda **kw: kw) as show:
+            await flow.async_step_init()
+            self.assertNotIn("short_heartbeat", show.call_args.kwargs["data_schema"])
+
+        async def load():
+            with patch.object(P9SClient, "start", new_callable=AsyncMock):
+                await pkg.async_setup_entry(hass, entry)
+            return hass.data[pkg.DOMAIN][entry.entry_id].client
+
+        client = await load()
+        self.assertFalse(client.heartbeat_diagnostics()["short_heartbeat"])
+        client._set_heartbeat_mode("trial")
+        self.assertFalse(updates)
+        client._set_heartbeat_mode("short")
+        self.assertEqual(len(updates), 1)
+        entry.data = {**entry.data, "host": "192.0.2.9"}
+        restored = await load()
+        self.assertEqual(restored.heartbeat_diagnostics()["mode"], "short")
+        entry.data = {**entry.data, "coord_id": "FFFFFFFFFFFFFFFF"}
+        self.assertEqual((await load()).heartbeat_diagnostics()["mode"], "normal")
+        entry.data = {**entry.data, "coord_id": self.gateway_coord}
+        restored._set_heartbeat_mode("normal")
+        self.assertEqual(len(updates), 2)
+        self.assertEqual(entry.data, {"host": "192.0.2.9", "coord_id": self.gateway_coord})
+        self.assertEqual((await load()).heartbeat_diagnostics()["mode"], "normal")
+
+    async def test_short_heartbeat_timeout_keeps_last_session_evidence(self):
+        client = P9SClient(
+            "192.0.2.44", expected_coord_id=self.gateway_coord, connection_factory=self.mock.connect,
+            post_login_wait=0.03, bind_interval=0.01, reconnect_delays=(5,),
+            read_timeout=0.25, discovery_window=0.04, learned_short_heartbeat=True,
+        )
+        self.addAsyncCleanup(client.stop)
+        await client.start()
+        await client.wait_ready(3)
+        writer = self.mock._writers[0]
+        beat = build_5a(0, 4, bytes.fromhex(self.gateway_coord))
+        writer.write(build_5a(0, 4, b"\xff" * 8) + beat * 3)
+        await writer.drain()
+        await self._wait_until(lambda: client.heartbeat_diagnostics()["recent"], timeout=3)
+        session = client.heartbeat_diagnostics()["recent"][-1]
+        self.assertEqual(session["result"], "read_timeout")
+        self.assertEqual(session["unmatched_heartbeats"], 1)
+        self.assertEqual(session["short_writes"], 3)
+        self.assertEqual(session["initial_mode"], "short")
+        self.assertEqual(client.heartbeat_diagnostics()["mode"], "normal")
+        self.assertEqual(session["normal_writes"], 0)
+        self.assertEqual(self.mock.hb_acks_received, 3)
+        self.assertIsNone(session["last_clock_write_s"])
+        self.assertGreaterEqual(session["duration_s"] - session["last_rx_s"], 0.24)
+
+    async def test_heartbeat_write_failure_ends_unhealthy_session(self):
+        client = await self._connected_client()
+        send = client._send_raw
+
+        async def fail_ack(raw):
+            if raw[4] == 0x16:
+                raise BrokenPipeError("test")
+            await send(raw)
+
+        client._send_raw = fail_ack
+        self.mock._writers[0].write(build_5a(0, 4, bytes.fromhex(self.gateway_coord)))
+        await self._wait_until(lambda: self.mock.connections_accepted >= 2 and client.state.ready, timeout=2)
+        last = client.heartbeat_diagnostics()["recent"][-1]
+        self.assertEqual(last["result"], "heartbeat_write_failed")
+        self.assertEqual(last["heartbeat_rx"], 1)
+        self.assertEqual(last["normal_writes"] + last["short_writes"], 0)
+        self.assertIsNone(client.heartbeat_age)
+
+    async def test_cmd06_write_failure_reverts_without_second_reply(self):
+        client = P9SClient(
+            "192.0.2.44", expected_coord_id=self.gateway_coord, connection_factory=self.mock.connect,
+            post_login_wait=0.01, bind_interval=0.001, reconnect_delays=(0.02,), discovery_window=0.02,
+        )
+        client._set_heartbeat_mode("cmd06_trial")
+        send = client._send_raw
+        attempts = []
+
+        async def fail_ack(raw):
+            if raw[4] in (0x06, 0x16):
+                attempts.append(raw[4])
+                raise BrokenPipeError("test")
+            await send(raw)
+
+        client._send_raw = fail_ack
+        self.addAsyncCleanup(client.stop)
+        await client.start()
+        await client.wait_ready(timeout=3)
+        self.mock._writers[0].write(build_5a(0, 4, bytes.fromhex(self.gateway_coord)))
+        await self._wait_until(lambda: self.mock.connections_accepted >= 2 and client.state.ready, timeout=3)
+        diag = client.heartbeat_diagnostics()
+        self.assertEqual(attempts, [6])
+        self.assertEqual(diag["mode"], "normal")
+        self.assertGreater(diag["cooldown_s"], 1790)
+        self.assertEqual(diag["recent"][-1]["cmd06_writes"], 0)
+        self.assertEqual(diag["recent"][-1]["result"], "heartbeat_write_failed")
+        self.assertIsNone(client.heartbeat_age)
+
+    async def test_floor_unlock_button_only_controls_selected_zone(self):
+        from unittest.mock import patch
+        from custom_components.thinkhome_p9s import DOMAIN, ThinkHomeRuntime, button
+        from homeassistant.exceptions import HomeAssistantError
+
+        client = await self._connected_client()
         runtime = ThinkHomeRuntime(client, self.gateway_coord)
         hass = types.SimpleNamespace(data={DOMAIN: {"entry": runtime}})
         entry = types.SimpleNamespace(entry_id="entry", async_on_unload=self.addCleanup)
@@ -818,6 +1179,363 @@ class TestPureLiveDynamicDiscoveryAndControl(unittest.IsolatedAsyncioTestCase):
                 await unlocks()[-1].async_press()
         self.assertEqual(client.state.floor_zones[self.tid_dn, 6].panel_lock, 2)
         self.assertFalse(client._pending_cmd_acks)
+
+    async def test_ac_rediscovery_button_only_adds_real_zones(self):
+        from unittest.mock import patch
+        from custom_components.thinkhome_p9s import DOMAIN, ThinkHomeRuntime, button, client as mod
+        from custom_components.thinkhome_p9s.climate import DynamicClimateManager, ThinkHomeACZone
+        from custom_components.thinkhome_p9s.diagnostics import build_diagnostics_payload
+        from homeassistant.exceptions import HomeAssistantError
+
+        self.mock.initial_ac_routes = [1, 2, 3, 4, 5]
+        client = await self._connected_client()
+        runtime = ThinkHomeRuntime(client, self.gateway_coord)
+        climates, buttons, unsubs, sent = [], [], [], []
+        manager = DynamicClimateManager(runtime, climates.extend)
+        client.add_listener(manager.sync_live_entities)
+        manager.sync_live_entities()
+        manager.restore_known_ac_routes([(self.tid_ac, 7)])
+        original = {e._route: e for e in climates if e._tid == self.tid_ac}
+        self.assertEqual(set(original), {1, 2, 3, 4, 5, 7})
+        hass = types.SimpleNamespace(data={DOMAIN: {"entry": runtime}})
+        entry = types.SimpleNamespace(entry_id="entry", options={}, async_on_unload=unsubs.append)
+        await button.async_setup_entry(hass, entry, buttons.extend)
+        refresh, = [b for b in buttons if isinstance(b, button.ThinkHomeRediscoverACButton)]
+        original_buttons = buttons.copy()
+        self.assertEqual(refresh._attr_name, "重新发现空调分区")
+        send = client._send_raw
+
+        async def record(frame, **kwargs):
+            sent.append(frame)
+            await send(frame, **kwargs)
+
+        client._send_raw = record
+        runtime.read_only = True
+        with self.assertRaisesRegex(HomeAssistantError, "只读"):
+            await refresh.async_press()
+        self.assertFalse(sent)
+        runtime.read_only = False
+        self.mock.initial_ac_routes = [1, 7]
+        with patch.object(mod, "AC_SCAN_WINDOW_SECONDS", 0.12):
+            await refresh.async_press()
+            self.assertFalse(refresh.available)
+            with self.assertRaisesRegex(HomeAssistantError, "正在进行"):
+                await refresh.async_press()
+            # A positive control echo, an empty slot and a heating zone are not discoveries.
+            for body in ("111500000600004018", "811500000600000100", "811600000600000101"):
+                raw = build_5a(0, 0x90, bytes.fromhex(self.tid_ac + "FFFE01" + body))
+                await client._handle_frame(StreamParser5A().feed(raw)[0])
+            await self.mock.push_ac_zone_report(self.tid_ac, 8, 22)
+            await self.mock.push_ac_zone_report(self.tid_ac, 8, 23)
+            await self._wait_until(lambda: refresh.available, timeout=2)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0], build_cmd0a_bind(self.tid_ac, sent[0][2]))
+        self.assertEqual(client.ac_scan.summary, "扫描结束，收到 3 路，新增 1 路（8）")
+        self.assertEqual(client.state.ac_session_routes[self.tid_ac], {1, 2, 3, 4, 5, 7, 8})
+        self.assertEqual(self.mock.connections_accepted, 1)
+        self.assertEqual(buttons, original_buttons)
+        self.assertIn((self.tid_ac, 6), client.state.floor_zones)
+        self.assertEqual([e._route for e in climates if isinstance(e, ThinkHomeACZone)], [1, 2, 3, 4, 5, 7, 8])
+        self.assertTrue(all(e in climates for e in original.values()))
+        zones = build_diagnostics_payload(runtime, entry)["ac_zones"]
+        self.assertEqual({z["route"]: z["passes_entity_filter"] for z in zones if z["route"] in (6, 8)},
+                         {6: False, 8: True})
+        self.assertNotIn(self.tid_ac, str(client.ac_scan.snapshot()))
+        self.assertIsNone(client._ac_refresh_timer)
+        unsubs[0]()
+
+    async def test_ac_rediscovery_empty_interrupted_and_stale(self):
+        from unittest.mock import patch
+        from custom_components.thinkhome_p9s import client as mod
+
+        client = await self._connected_client()
+        previous = dict(client.state.ac_zones)
+        self.mock.initial_ac_routes = []
+        with patch.object(mod, "AC_SCAN_WINDOW_SECONDS", 0.05):
+            await client.async_rediscover_ac()
+            await asyncio.sleep(0.1)
+        self.assertEqual(client.ac_scan.snapshot()["valid_route_count"], 0)
+        self.assertEqual(client.state.ac_zones, previous)
+        await client.async_rediscover_ac()
+        await self.mock.drop_all_clients()
+        await self._wait_until(lambda: self.mock.connections_accepted >= 2 and client.state.ready, timeout=3)
+        self.assertEqual(client.ac_scan.status, "interrupted")
+        self.assertIsNone(client._ac_refresh_timer)
+        self.assertEqual(client.state.ac_zones, previous)
+        self.assertFalse(client.ac_refresh_targets)
+        with self.assertRaisesRegex(ValueError, "还没有收到空调状态"):
+            await client.async_rediscover_ac()
+
+    async def test_mismatched_gateway_and_stale_scan_send_nothing(self):
+        from custom_components.thinkhome_p9s import client as mod
+        from unittest.mock import AsyncMock
+        client = await self._connected_client()
+        client._send_raw = AsyncMock()
+        client.state.coord_id = "FFFFFFFFFFFFFFFF"
+        with self.assertRaisesRegex(ConnectionError, "身份不匹配"):
+            await client.async_set_switch(self.tid_p8c_a, 6, True)
+        with self.assertRaises(ConnectionError):
+            await client.async_rediscover_ac()
+        client.state.coord_id = self.gateway_coord
+        client._last_live_signal = mod.monotonic() - 30
+        with self.assertRaises(ConnectionError):
+            await client.async_rediscover_ac()
+        client._send_raw.assert_not_awaited()
+        self.assertIsNone(client.ac_scan)
+        self.assertEqual(self.mock.connections_accepted, 1)
+
+    async def test_queued_refresh_and_clock_respect_read_only_before_write(self):
+        from unittest.mock import patch
+
+        client = await self._connected_client()
+        allowed = True
+        client._control_allowed = lambda: allowed
+        with patch.object(client._writer, "write") as write:
+            async with client._tx_lock:
+                refresh = asyncio.create_task(client.async_rediscover_ac())
+                clock = asyncio.create_task(client.async_sync_time())
+                await asyncio.sleep(0)
+                allowed = False
+            for task in (refresh, clock):
+                with self.assertRaisesRegex(ConnectionError, "只读"):
+                    await task
+            write.assert_not_called()
+        self.assertEqual(client.ac_scan.status, "interrupted")
+        self.assertEqual(client.state.time_sync_count, 0)
+        self.assertIsNone(client._ac_refresh_timer)
+
+    async def test_read_only_during_reconnect_blocks_waiting_control(self):
+        from custom_components.thinkhome_p9s import client as mod
+        client = await self._connected_client()
+        allowed = True
+        client._control_allowed = lambda: allowed
+        client._last_live_signal = mod.monotonic() - 30
+        pending = asyncio.create_task(client.async_set_switch(self.tid_p8c_a, 6, True))
+        await asyncio.sleep(0)
+        self.assertFalse(client.state.ready)
+        allowed = False
+        with self.assertRaisesRegex(ConnectionError, "只读"):
+            await pending
+        self.assertTrue(client.state.ready)
+        self.assertFalse(self.mock.cmd10_received or client._pending_switch_acks)
+
+    async def test_stale_controls_share_one_verified_reconnect(self):
+        from custom_components.thinkhome_p9s import client as mod
+        client = await self._connected_client()
+        client._last_live_signal = client._last_heartbeat = mod.monotonic() - 28
+        # A different gateway cannot keep this session alive.
+        beat = build_5a(0, 4, bytes.fromhex("FFFFFFFFFFFFFFFF"))
+        await client._handle_frame(StreamParser5A().feed(beat)[0])
+        old = client._writer
+        sent = []
+        send = client._send_raw
+
+        async def record(raw):
+            if raw[4] == 0x10:
+                sent.append((client._writer, client.state.ready, client.state.coord_id))
+            await send(raw)
+
+        client._send_raw = record
+        self.assertEqual(await asyncio.gather(
+            client.async_set_switch(self.tid_p8c_a, 6, True),
+            client.async_set_ac_temperature(self.tid_ac, 2, 24),
+            client.async_set_dimmer_brightness(self.tid_p8c_a, 4, 50, wait_ack=False),
+        ), [True, True, True])
+        self.assertIsNot(client._writer, old)
+        self.assertEqual(sent, [(client._writer, True, self.gateway_coord)] * 3)
+        self.assertEqual(client.control_reconnects, 1)
+        self.assertEqual(self.mock.connections_accepted, 2)
+        self.assertEqual(self.mock.cmd10_received.count((self.tid_p8c_a, 6, 255)), 1)
+        self.assertFalse(client._pending_switch_acks or client._pending_cmd_acks)
+        client._last_live_signal = mod.monotonic() - 60
+        beat = build_5a(0, 4, bytes.fromhex(self.gateway_coord))
+        await client._handle_frame(StreamParser5A().feed(beat)[0])
+        self.assertTrue(await client.async_set_switch(self.tid_p8c_a, 6, False))
+        self.assertEqual(self.mock.connections_accepted, 2)
+
+    async def test_failed_recovery_never_sends_delayed_control(self):
+        from unittest.mock import patch
+        from custom_components.thinkhome_p9s import client as mod
+        client = await self._connected_client()
+        client._last_heartbeat = None
+        client._last_live_signal = mod.monotonic() - 30
+        with patch.object(mod, "CONTROL_READY_TIMEOUT", 0.03):
+            with self.assertRaisesRegex(ConnectionError, "未发送控制指令"):
+                await client.async_set_switch(self.tid_p8c_a, 6, True)
+        await client.wait_ready(3)
+        self.assertFalse(self.mock.cmd10_received)
+        self.assertFalse(client._pending_switch_acks)
+
+    async def test_only_current_terminal_status_keeps_control_session_live(self):
+        from custom_components.thinkhome_p9s import client as mod
+        client = await self._connected_client()
+        client._last_live_signal = client._last_heartbeat = mod.monotonic() - 35
+        for tid in ("FFFFFFFFFFFFFFFF", self.tid_p8c_a):
+            raw = build_5a(0, 0x90, bytes.fromhex(tid + "FFFE018111000006000000FF"))
+            await client._handle_frame(StreamParser5A().feed(raw)[0])
+            self.assertEqual(client.silent_seconds < 27, tid == self.tid_p8c_a)
+        self.assertGreater(client.heartbeat_age, 30)
+        self.assertTrue(await client.async_set_switch(self.tid_p8c_a, 6, False))
+        self.assertEqual(self.mock.connections_accepted, 1)
+
+    async def test_lost_ack_does_not_resend_control(self):
+        client = await self._connected_client()
+        original = client._send_raw
+        sent = []
+
+        async def drop(raw):
+            if raw[4] == 0x10:
+                sent.append(raw)
+                return
+            await original(raw)
+
+        client._send_raw = drop
+        with self.assertRaisesRegex(TimeoutError, "未收到网关回执"):
+            await client.async_set_switch(self.tid_p8c_a, 6, True, timeout=0.01)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(self.mock.connections_accepted, 1)
+        self.assertFalse(client._pending_switch_acks)
+
+    async def test_ac_scan_once_from_options_to_result(self) -> None:
+        from unittest.mock import patch
+        from custom_components.thinkhome_p9s import DOMAIN, ThinkHomeRuntime, _async_update_listener
+        from custom_components.thinkhome_p9s import client as mod
+        from custom_components.thinkhome_p9s.climate import DynamicClimateManager
+        from custom_components.thinkhome_p9s.config_flow import ThinkHomeP9SOptionsFlow
+        from custom_components.thinkhome_p9s.diagnostics import build_diagnostics_payload
+        from custom_components.thinkhome_p9s.sensor import DynamicSensorManager
+
+        self.assertEqual(mod.AC_SCAN_WINDOW_SECONDS, 90)
+        self.assertEqual(mod.DEFAULT_DISCOVERY_WINDOW_SECONDS, 45)
+        self.mock.initial_ac_routes = [1, 2, 3, 4, 5]
+        client = P9SClient(
+            "192.0.2.44", expected_coord_id=self.gateway_coord, connection_factory=self.mock.connect,
+            post_login_wait=0.03, bind_interval=0.01, reconnect_delays=(0.01,),
+            discovery_window=0.05,
+        )
+        runtime = ThinkHomeRuntime(client, self.gateway_coord)
+        entry = types.SimpleNamespace(entry_id="ac", options={})
+        hass = types.SimpleNamespace(
+            data={DOMAIN: {"ac": runtime}},
+            config_entries=types.SimpleNamespace(
+                async_update_entry=lambda entry, options: setattr(entry, "options", options)
+            ),
+        )
+        climates, sensors, sent = [], [], []
+        client.add_listener(DynamicClimateManager(runtime, climates.extend).sync_live_entities)
+        client.add_listener(DynamicSensorManager(runtime, sensors.extend).sync_live_entities)
+        original = client._send_raw
+
+        async def record(frame):
+            sent.append(frame[4])
+            await original(frame)
+
+        client._send_raw = record
+        await client.start()
+        try:
+            await self._wait_until(lambda: self.mock.discovery_closed_cleanly)
+            self.assertIsNone(client.ac_scan)
+            opts = {"read_only": True, "ac_scan_once": True, "rescan_now": True}
+            result = await ThinkHomeP9SOptionsFlow(entry).async_step_init(opts)
+            entry.options = result["data"]
+            with patch.object(mod, "AC_SCAN_WINDOW_SECONDS", 0.4):
+                await _async_update_listener(hass, entry)
+                self.assertFalse(entry.options["ac_scan_once"] or entry.options["rescan_now"])
+                self.assertTrue(runtime.read_only)
+                await _async_update_listener(hass, entry)
+                await self._wait_until(lambda: client.ac_scan is not None and client.state.ready)
+                await asyncio.sleep(0.12)
+                self.assertTrue(self.mock.discovery_flag)
+                for coord in (self.gateway_coord, "FFFFFFFFFFFFFFFF"):
+                    beat, = StreamParser5A().feed(build_5a(0, 0x04, bytes.fromhex(coord)))
+                    await client._handle_frame(beat)
+                await self.mock.push_ac_zone_report(self.tid_ac, 6, 24)
+                await self._wait_until(lambda: client.ac_scan.status == "finished")
+                await self._wait_until(lambda: not self.mock.discovery_flag)
+            self.assertEqual(self.mock.connections_accepted, 2)
+            scan_sensor, = [s for s in sensors if s._spec.key == "ac_scan"]
+            self.assertEqual(scan_sensor.native_value, "扫描结束，收到 6 路有效状态（1、2、3、4、5、6）")
+            self.assertEqual(sum(e._tid == self.tid_ac for e in climates), 6)
+            snapshot = scan_sensor.extra_state_attributes
+            self.assertEqual(snapshot["heartbeat_count"], 1)
+            self.assertLessEqual(snapshot["last_heartbeat_s"], snapshot["elapsed_seconds"])
+            self.assertEqual(snapshot["reports"][-1]["route"], 6)
+            self.assertNotIn(self.tid_ac, str(snapshot))
+            self.assertEqual(build_diagnostics_payload(runtime, entry)["ac_scan"], snapshot)
+            await client.async_trigger_rescan()
+            await self._wait_until(lambda: self.mock.connections_accepted == 3 and client.state.ready and not self.mock.discovery_flag)
+            self.assertEqual(client.discovery_window, 0.05)
+            self.assertEqual(scan_sensor.extra_state_attributes, snapshot)
+            # The end of the scan freezes only its summary. Later spontaneous
+            # reports still create entities even after discovery is closed.
+            await self.mock.push_ac_zone_report(self.tid_ac, 8, 23)
+            await self._wait_until(lambda: sum(e._tid == self.tid_ac for e in climates) == 7)
+            self.assertEqual(scan_sensor.extra_state_attributes, snapshot)
+            self.assertNotIn(0x10, sent)
+            self.assertNotIn(0x08, sent)
+        finally:
+            await client.stop()
+
+    async def test_ac_0157_sequence_and_non_contiguous_route(self) -> None:
+        from unittest.mock import patch
+        from custom_components.thinkhome_p9s import ThinkHomeRuntime
+        from custom_components.thinkhome_p9s.ac_scan import ACScan
+        from custom_components.thinkhome_p9s.climate import DynamicClimateManager
+
+        client = P9SClient("192.0.2.44", expected_coord_id=self.gateway_coord)
+        runtime = ThinkHomeRuntime(client, self.gateway_coord)
+        added = []
+        client.add_listener(DynamicClimateManager(runtime, added.extend).sync_live_entities)
+        parser = StreamParser5A()
+
+        async def report(cmd, payload):
+            data = bytes.fromhex(self.tid_ac + payload)
+            frame, = parser.feed(build_5a(0, cmd, data))
+            await client._handle_frame(frame)
+
+        await report(7, "0005050157010209")
+        self.assertEqual(client.state.discovered_terminals[self.tid_ac].hw_type, 0x0157)
+        client.ac_scan = ACScan("2026-12-20T00:00:00", 90, _start=0)
+        await report(0x90, "FFFE011F6100010501000000000000000000")
+        self.assertFalse(added)
+        with patch("custom_components.thinkhome_p9s.ac_scan.monotonic") as now:
+            for route in range(1, 6):
+                now.return_value = 8.98 + 11 * (route - 1)
+                await report(0x90, f"FFFE0181150000{route:02X}00000101")
+            self.assertEqual(len(added), 5)
+            # Hypothetical additional unit. There is no guarantee its address is 6.
+            now.return_value = 63.98
+            await report(0x90, "FFFE01811500000800004018")
+            now.return_value = 90.7
+            client.ac_scan.finish(interrupted=False)
+        self.assertEqual([e._route for e in added], [1, 2, 3, 4, 5, 8])
+        self.assertEqual(client.ac_scan.snapshot()["reports"][-1]["first_report_s"], 63.98)
+        self.assertIn("（1、2、3、4、5、8）", client.ac_scan.summary)
+
+    async def test_ac_scan_interrupted_and_excludes_non_poll_data(self) -> None:
+        client = P9SClient(
+            "192.0.2.44", expected_coord_id=self.gateway_coord, connection_factory=self.mock.connect,
+            post_login_wait=0.03, bind_interval=0.01, reconnect_delays=(5,),
+        )
+        await client.async_trigger_rescan(ac_scan=True)
+        await client.start()
+        try:
+            await client.wait_ready(timeout=3)
+            self.assertEqual(client.ac_scan.window_seconds, 90)
+            parser = StreamParser5A()
+            for body in ("111500000600004018", "811600000600000101", "811500000700000100",
+                         "1F91000001DA15010300", "811500000000004018"):
+                frame, = parser.feed(build_5a(0, 0x90, bytes.fromhex(self.tid_ac + "FFFE01" + body)))
+                await client._handle_frame(frame)
+            await self.mock.drop_all_clients()
+            await self._wait_until(lambda: not client.state.connected, timeout=2)
+            result = client.ac_scan.snapshot()
+            self.assertEqual(result["status"], "interrupted")
+            self.assertEqual([z["route"] for z in result["reports"]], [2, 3, 7])
+            self.assertEqual(result["valid_route_count"], 2)
+            self.assertFalse(client._ac_scan_pending)
+        finally:
+            await client.stop()
 
     async def test_live_hot_add_all_platforms_and_default_writable(self) -> None:
         pkg = importlib.import_module("custom_components.thinkhome_p9s")
@@ -879,7 +1597,7 @@ class TestPureLiveDynamicDiscoveryAndControl(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(switches_added), 5)  # 2 P9C switches + 3 K8pro display config switches
             self.assertEqual(len([e for e in switches_added if isinstance(e, switch_mod.ThinkHomeRelaySwitch)]), 2)
             self.assertEqual(len([e for e in switches_added if isinstance(e, switch_mod.ThinkHomePanelDisplaySwitch)]), 3)
-            self.assertGreaterEqual(client.state.time_sync_count, 1)
+            self.assertEqual(client.state.time_sync_count, 0)
             self.assertEqual(len(sensors_added), 15)  # 14 original + 1 K8pro diagnostic panel_bindings sensor
             self.assertEqual(
                 len([e for e in sensors_added if e._spec.key == "panel_bindings"]),
@@ -1205,6 +1923,200 @@ class TestV050UniversalFamiliesAndPlatforms(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(store.raw_devices[(tid, 0x71, 1)].last_attr, bytes((2, 0, 0, 9)))
 
+    async def test_p4dc_discovery_and_brightness_round_trip(self) -> None:
+        from unittest.mock import AsyncMock
+        from custom_components.thinkhome_p9s import ThinkHomeRuntime, light, switch
+
+        client = P9SClient("192.0.2.1")
+        client.state.connected = client.state.ready = True
+        client._writer = types.SimpleNamespace(is_closing=lambda: False)
+        client._send_raw = AsyncMock()
+        runtime = ThinkHomeRuntime(client, "001AC10499998888")
+        lights, switches = [], []
+        client.add_listener(light.DynamicLightManager(runtime, lights.extend).sync_live_entities)
+        client.add_listener(switch.DynamicSwitchManager(runtime, switches.extend).sync_live_entities)
+        parser = StreamParser5A()
+        tid = "041BE90000000001"
+        client._session_bound.add(tid)
+
+        async def report(cmd, data):
+            await client._handle_frame(parser.feed(build_5a(0, cmd, bytes.fromhex(tid + data)))[0])
+
+        await report(7, "000506001801071801")
+        self.assertEqual(runtime.terminals[tid].product, "P4DC")
+        self.assertEqual(len(lights), 4)
+        for ch, entity in enumerate(lights, 1):
+            self.assertEqual(entity._attr_unique_id, f"thinkhome_p9s_{tid.lower()}_dim_{ch}")
+            self.assertEqual(entity._attr_supported_color_modes, {light.ColorMode.BRIGHTNESS})
+            self.assertIsNone(entity.brightness)
+
+        await report(0x90, "FFFE01811200000400000064")
+        self.assertEqual(lights[3].brightness, 255)
+        await lights[3].async_turn_on(brightness=128)
+        tx = parser.feed(client._send_raw.call_args.args[0])[0]
+        self.assertEqual(tx.cmd, 0x10)
+        self.assertEqual(tx.data[14:22].hex(), "1200000400000032")
+        await report(0x90, "FFFE01111200000400000032")
+        self.assertEqual(lights[3].brightness, 128)
+        self.assertIs(lights[3].is_on, True)
+        await report(0x90, "FFFE01811200000400000000")
+        self.assertIs(lights[3].is_on, False)
+        self.assertEqual(lights[3].brightness, 0)
+        # Relay echoes must not generate another set of controls for a known P4DC.
+        await report(0x90, "FFFE01811100000100000000")
+        await report(0x90, "FFFE01811100000200000000")
+        self.assertEqual(switches, [])
+        self.assertEqual(len(lights), 4)
+
+        # A second unit can send its first brightness value before its hardware report.
+        tid = "041BE90000000002"
+        await report(0x90, "FFFE01811200000400000064")
+        await report(7, "000506001801071802")
+        self.assertEqual(len({e._attr_unique_id for e in lights}), 8)
+        self.assertEqual(len(lights), 8)
+        self.assertEqual(lights[4].brightness, 255)
+        self.assertEqual(lights[3].brightness, 0)
+
+    async def test_p4dc_direct_sliders_and_on_restore_each_channel(self):
+        from unittest.mock import AsyncMock
+        from custom_components.thinkhome_p9s import DOMAIN, ThinkHomeRuntime, light, number
+        from custom_components.thinkhome_p9s.const import PLATFORMS
+        from homeassistant.exceptions import HomeAssistantError
+
+        self.assertIn("number", PLATFORMS)
+        client = P9SClient("192.0.2.1")
+        client.state.connected = client.state.ready = True
+        client._writer = types.SimpleNamespace(is_closing=lambda: False)
+        client._send_raw = AsyncMock()
+        runtime = ThinkHomeRuntime(client, "001AC10499998888")
+        hass = types.SimpleNamespace(data={DOMAIN: {"test": runtime}})
+        cleanup, sliders, lights = [], [], []
+        entry = types.SimpleNamespace(entry_id="test", async_on_unload=cleanup.append)
+        await number.async_setup_entry(hass, entry, sliders.extend)
+        await light.async_setup_entry(hass, entry, lights.extend)
+        parser = StreamParser5A()
+        t1, t2 = "041BE90000000001", "041BE90000000002"
+        client._session_bound.update((t1, t2))
+
+        async def report(tid, cmd, data):
+            await client._handle_frame(parser.feed(build_5a(0, cmd, bytes.fromhex(tid + data)))[0])
+
+        def check_tx(tid, ch, pct):
+            client._send_raw.assert_awaited_once()
+            tx, = parser.feed(client._send_raw.call_args.args[0])
+            self.assertEqual(tx.cmd, 0x10)
+            self.assertEqual(tx.data[1:9], bytes.fromhex(tid))
+            self.assertEqual(tx.data[14:], bytes([0x12, 0, 0, ch, 0, 0, 0, pct]))
+            client._send_raw.reset_mock()
+
+        await report(t1, 0x90, "FFFE01811200000400000025")
+        self.assertFalse(sliders)
+        for tid in (t1, t1, t2):
+            await report(tid, 7, "000506001801071801")
+        self.assertEqual(len(sliders), 8)
+        self.assertEqual(len({s._attr_unique_id for s in sliders}), 8)
+        ch4 = next(e for e in lights if e._tid == t1 and e._channel == 4)
+        self.assertEqual(sliders[3].native_value, 37)
+        self.assertIsNone(sliders[7].native_value)
+        for s in sliders:
+            self.assertEqual(s._attr_mode, number.NumberMode.SLIDER)
+            self.assertEqual((s._attr_native_min_value, s._attr_native_max_value, s._attr_native_step), (0, 100, 1))
+            self.assertEqual(s._attr_native_unit_of_measurement, "%")
+        for ch in range(1, 5):
+            for pct in (0, 1, 50, 100):
+                await sliders[ch-1].async_set_native_value(pct)
+                check_tx(t1, ch, pct)
+        # Writes alone must not overwrite confirmed state or the restore value.
+        self.assertEqual(sliders[3].native_value, 37)
+        await ch4.async_turn_off()
+        check_tx(t1, 4, 0)
+        await report(t1, 0x90, "FFFE01111200000400000000")
+        self.assertEqual(sliders[3].native_value, 0)
+        await ch4.async_turn_on()
+        check_tx(t1, 4, 37)
+        await report(t1, 0x90, "FFFE01811200000400000025")
+        self.assertTrue(ch4.is_on)
+        self.assertEqual(ch4.brightness, 94)
+        self.assertEqual(sliders[3].native_value, 37)
+        await ch4.async_turn_on(brightness=128)
+        check_tx(t1, 4, 50)
+        await report(t1, 0x90, "FFFE01111200000400000032")
+        self.assertEqual(sliders[3].native_value, 50)
+        await ch4.async_turn_on(brightness=0)
+        check_tx(t1, 4, 0)
+        with self.assertRaisesRegex(HomeAssistantError, "色温"):
+            await ch4.async_turn_on(brightness=128, color_temp_kelvin=3500)
+        client._send_raw.assert_not_awaited()
+        for entity in lights:
+            if entity is not ch4:
+                await entity.async_turn_on()
+                check_tx(entity._tid, entity._channel, 100)
+        for invalid in (-1, 101):
+            with self.assertRaises(HomeAssistantError):
+                await sliders[3].async_set_native_value(invalid)
+        runtime.read_only = True
+        with self.assertRaises(HomeAssistantError):
+            await sliders[3].async_set_native_value(60)
+        client._send_raw.assert_not_awaited()
+        for unsubscribe in cleanup:
+            unsubscribe()
+
+    async def test_other_dimmer_keeps_existing_on_command_without_p4dc_sliders(self):
+        from unittest.mock import AsyncMock
+        from custom_components.thinkhome_p9s import DOMAIN, ThinkHomeRuntime, light, number
+        from custom_components.thinkhome_p9s.const import HW_TYPE_DIMMER_4CH
+
+        tid = "041BE90000000003"
+        client = P9SClient("192.0.2.1")
+        runtime = ThinkHomeRuntime(client, "001AC10499998888")
+        client.state._ensure_discovered(tid).hw_type = HW_TYPE_DIMMER_4CH
+        client.async_set_dimmer_brightness = AsyncMock()
+        sliders = []
+        await number.async_setup_entry(
+            types.SimpleNamespace(data={DOMAIN: {"test": runtime}}),
+            types.SimpleNamespace(entry_id="test", async_on_unload=lambda fn: None), sliders.extend)
+        self.assertFalse(sliders)
+        await light.ThinkHomeDimmerLight(runtime, tid, 1).async_turn_on()
+        client.async_set_dimmer_brightness.assert_awaited_once_with(tid, 1, 0xFF, wait_ack=False)
+
+    async def test_legacy_auto_clock_option_cannot_reenable_clock_writes(self) -> None:
+        from unittest.mock import AsyncMock
+        from custom_components.thinkhome_p9s import DOMAIN, ThinkHomeRuntime, _async_update_listener
+
+        coord = "001AC10499998888"
+        client = P9SClient("192.0.2.1", expected_coord_id=coord)
+        client.state.connected = client.state.ready = True
+        client.state.coord_id = coord
+        client._writer = types.SimpleNamespace(is_closing=lambda: False)
+        client._send_raw = AsyncMock()
+        entry = types.SimpleNamespace(entry_id="entry", options={})
+        hass = types.SimpleNamespace(data={DOMAIN: {"entry": ThinkHomeRuntime(client, coord)}})
+        parser = StreamParser5A()
+        request = parser.feed(build_5a(1, 7, bytes.fromhex(coord + "0003080000000000000000")))[0]
+        beat = parser.feed(build_5a(1, 4, bytes.fromhex(coord)))[0]
+        for options in ({"auto_time_sync": True}, {"auto_time_sync": False}, {}):
+            with self.subTest(options=options):
+                entry.options = options
+                await _async_update_listener(hass, entry)
+                client._send_raw.reset_mock()
+                await client._handle_frame(request)
+                await client._handle_frame(beat)
+                self.assertEqual([c.args[0][4] for c in client._send_raw.call_args_list], [0x16])
+                self.assertEqual(client.state.time_sync_count, 0)
+
+    async def test_connection_warning_identifies_host_and_empty_timeout(self) -> None:
+        client = P9SClient("192.0.2.1", reconnect_delays=(0.01,))
+
+        async def fail():
+            client._stop_event.set()
+            raise TimeoutError()
+
+        client._run_single_session = fail
+        with self.assertLogs("custom_components.thinkhome_p9s.client", level="WARNING") as logs:
+            await client._run_loop()
+        self.assertIn("192.0.2.1:3030", logs.output[0])
+        self.assertIn("TimeoutError", logs.output[0])
+
     async def test_v050_universal_platforms_dimmer_rgbw_fan_music_security_lock(self) -> None:
         from custom_components.thinkhome_p9s.const import (
             HW_TYPE_DIMMER_CCT,
@@ -1227,6 +2139,7 @@ class TestV050UniversalFamiliesAndPlatforms(unittest.IsolatedAsyncioTestCase):
         client = P9SClient("192.168.1.99", 3030)
         client.state.connected = True
         client.state.ready = True
+        client._writer = types.SimpleNamespace(is_closing=lambda: False)
         sent_frames: list[bytes] = []
 
         async def _capture_raw(raw: bytes) -> None:
@@ -1351,6 +2264,130 @@ class TestK8ProTimeAndDisplayRules(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(store.gateway_time["minute"], 5)
         self.assertEqual(decode_p9s_datetime(bytes.fromhex("EA070C0203101F0D"))["year"], 2026)
 
+    async def test_clock_service_invalid_target_never_falls_back(self) -> None:
+        from unittest.mock import AsyncMock
+        from homeassistant.exceptions import HomeAssistantError
+
+        pkg = importlib.import_module("custom_components.thinkhome_p9s")
+        services = {}
+        coord = "001AC10499998888"
+        client = P9SClient("192.0.2.1")
+        client.async_sync_time = AsyncMock()
+        hass = types.SimpleNamespace(
+            data={pkg.DOMAIN: {"entry": pkg.ThinkHomeRuntime(client, coord)}},
+            services=types.SimpleNamespace(
+                async_register=lambda domain, name, handler: services.update({name: handler})
+            ),
+        )
+        pkg._ensure_services_registered(hass)
+        for data in ({"coord_id": "DEADBEEF"}, {"coord_id": ":-"}, {"datetime": "not-a-date"}):
+            with self.assertRaises(HomeAssistantError):
+                await services["sync_time"](types.SimpleNamespace(data=data))
+        other = P9SClient("192.0.2.2")
+        other.async_sync_time = AsyncMock()
+        hass.data[pkg.DOMAIN]["other"] = pkg.ThinkHomeRuntime(other, "001AC10499998889", read_only=True)
+        with self.assertRaisesRegex(HomeAssistantError, "只读"):
+            await services["sync_time"](types.SimpleNamespace(data={}))
+        other.async_sync_time.assert_not_awaited()
+        client.async_sync_time.assert_not_awaited()
+        await services["sync_time"](types.SimpleNamespace(data={"coord_id": coord.lower()}))
+        client.async_sync_time.assert_awaited_once_with(None, source="service")
+
+    async def test_clock_local_midnight_and_independent_gateway_sample(self) -> None:
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import AsyncMock
+
+        coord = "001AC10499998888"
+        local = datetime(2026, 12, 19, 0, 5, 42, tzinfo=timezone(timedelta(hours=8)))
+        client = P9SClient("192.0.2.1", local_now=lambda: local)
+        st = client.state
+        st.connected = st.ready = True
+        st.coord_id = coord
+        client._writer = types.SimpleNamespace(is_closing=lambda: False)
+        client._send_raw = AsyncMock()
+        parser = StreamParser5A()
+
+        async def report(payload: str) -> None:
+            frame = build_5a(1, 7, bytes.fromhex(coord + "000308" + payload))
+            await client._handle_frame(parser.feed(frame)[0])
+
+        client._in_discovery_window = True
+        await report("0000000000000000")
+        self.assertIsNone(st.gateway_offset_seconds)
+        with self.assertRaises(ConnectionError):
+            await client.async_sync_time()
+        client._send_raw.assert_not_awaited()
+        client._in_discovery_window = False
+
+        await report("EA070C1306080B2A")  # 08:11:42 vs HA 00:05:42
+        self.assertEqual(st.gateway_offset_seconds, 8 * 3600 + 360)
+        self.assertIsNone(st.clock_source)
+        client._send_raw.assert_not_awaited()
+        await client.async_sync_time()
+        self.assertEqual(st.clock_source, "manual")
+        self.assertFalse(st.gateway_report_after_send)
+        self.assertEqual(st.clock_diagnostics()["panel_clock_status"], "no_readback")
+        self.assertEqual(client._send_raw.call_args.args[0][16:24], bytes.fromhex("EA070C130600052A"))
+        await report("EA070C1306000529")
+        self.assertEqual(st.gateway_offset_seconds, -1)
+        self.assertTrue(st.gateway_report_after_send)
+        self.assertEqual(st.time_sync_count, 1)  # gateway samples never trigger writes
+        await client.async_sync_time(datetime.fromisoformat("2026-12-18T16:06:01+00:00"))
+        self.assertEqual(client._send_raw.call_args.args[0][16:24], bytes.fromhex("EA070C1306000601"))
+        self.assertEqual(st.clock_sent_at, "2026-12-19T00:05:42+08:00")
+        self.assertFalse(st.gateway_report_after_send)
+        client._send_raw.side_effect = ConnectionError("disconnected")
+        with self.assertRaises(ConnectionError):
+            await client.async_sync_time()
+        self.assertEqual(st.time_sync_count, 2)
+        self.assertEqual(st.last_time_sync_iso, "2026-12-19T00:06:01+08:00")
+
+    async def test_heartbeat_only_acks_after_midnight_and_wall_time_step(self) -> None:
+        from datetime import datetime, timedelta
+        from unittest.mock import AsyncMock
+
+        coord = "001AC10499998888"
+        wall = datetime.fromisoformat("2026-12-18T23:59:50+08:00")
+        client = P9SClient("192.0.2.1", local_now=lambda: wall)
+        client.state.connected = client.state.ready = True
+        client.state.coord_id = coord
+        client._writer = types.SimpleNamespace(is_closing=lambda: False)
+        client._send_raw = AsyncMock()
+        parser = StreamParser5A()
+        beat = parser.feed(build_5a(1, 4, bytes.fromhex(coord)))[0]
+        await client.async_sync_time()
+        for jump in (timedelta(seconds=20), timedelta(hours=1), timedelta(days=1)):
+            wall += jump
+            await client._handle_frame(beat)
+        self.assertEqual(client.state.clock_source, "manual")
+        self.assertEqual(client.state.time_sync_count, 1)
+        self.assertEqual([c.args[0][4] for c in client._send_raw.call_args_list], [8, 0x16, 0x16, 0x16])
+
+    async def test_display_enable_does_not_write_clock(self) -> None:
+        from unittest.mock import AsyncMock
+
+        coord = "001AC10499998888"
+        k8 = "101BE203CCCC0001"
+        client = P9SClient("192.0.2.1")
+        client.state.connected = client.state.ready = True
+        client.state.coord_id = coord
+        client._writer = types.SimpleNamespace(is_closing=lambda: False)
+        client._send_raw = AsyncMock()
+        client._send_cmd10_with_ack = AsyncMock(return_value=True)
+        await client.async_set_panel_show_item(k8, 4, True, wait_ack=False)
+        await client.async_set_panel_show_item(k8, 3, True)
+        await client.async_set_panel_show_item(k8, 4, False)
+        client._send_raw.assert_not_awaited()
+        await client.async_set_panel_show_item(k8, 4, True)
+        self.assertIsNone(client.state.clock_source)
+        client._send_raw.assert_not_awaited()
+        parser = StreamParser5A()
+        for prefix in ("001AC104FFFFFFFF000308", coord + "010308", coord + "000309"):
+            frame = build_5a(1, 7, bytes.fromhex(prefix + "EA070C130600000A"))
+            await client._handle_frame(parser.feed(frame)[0])
+        self.assertIsNone(client.state.gateway_report_at)
+        self.assertIsNone(client.state.gateway_time)
+
     def test_panel_62_codecs_color_scaling_and_rx_decode(self) -> None:
         from custom_components.thinkhome_p9s.const import (
             PANEL_ITEM_POWER,
@@ -1423,7 +2460,7 @@ class TestK8ProTimeAndDisplayRules(unittest.IsolatedAsyncioTestCase):
         # Ensure 0x1F/0x62 did NOT pollute raw_devices
         self.assertEqual(len(store.raw_devices), 0)
 
-    async def test_ha_k8pro_entities_auto_sync_and_slot0_bind(self) -> None:
+    async def test_ha_k8pro_entities_manual_sync_and_slot0_bind(self) -> None:
         from custom_components.thinkhome_p9s.const import (
             HW_TYPE_K8PRO,
             HW_TYPE_P9S,
@@ -1468,12 +2505,13 @@ class TestK8ProTimeAndDisplayRules(unittest.IsolatedAsyncioTestCase):
         t_k8.hw_type = HW_TYPE_K8PRO
         client._session_bound.add(k8)
 
-        # Auto-reply CMD 0x08 sub 3 when P9S sends CMD 0x07 sub 3
+        # Read CMD 0x07 sub 3 without sending an automatic time update.
         parser = StreamParser5A()
         req = build_5a(1, 0x07, bytes.fromhex(coord + "000308E407010103000000"))
         await client._handle_frame(parser.feed(req)[0])
-        self.assertEqual(client.state.time_sync_count, 1)
-        self.assertTrue(any(f[4] == 0x08 and f[14] == 0x03 for f in sent_frames))
+        self.assertEqual(client.state.time_sync_count, 0)
+        self.assertIsNotNone(client.state.gateway_report_at)
+        self.assertFalse(sent_frames)
 
         # Instantiate config entities
         btn = btn_mod.ThinkHomeSyncTimeButton(runtime)
@@ -1495,8 +2533,11 @@ class TestK8ProTimeAndDisplayRules(unittest.IsolatedAsyncioTestCase):
         # Press sync button
         sent_frames.clear()
         await btn.async_press()
-        self.assertEqual(client.state.time_sync_count, 2)
-        self.assertEqual(sent_frames[-1][4], 0x08)
+        self.assertEqual(client.state.time_sync_count, 1)
+        self.assertEqual(client.state.clock_source, "button")
+        self.assertEqual(len(sent_frames), 1)
+        self.assertEqual(sent_frames[0][4], 0x08)
+        self.assertEqual(sent_frames[0][13:16], bytes.fromhex("000308"))
 
         # Select night mode -> must bind slot0 (CMD 0x0A) first, then send op=0xA3!
         sent_frames.clear()
@@ -1515,15 +2556,28 @@ class TestK8ProTimeAndDisplayRules(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sent_frames[1][23], 0xA5)
         self.assertEqual(lights[1].rgb_color, (0, 255, 0))
 
-        # Toggle per-K8pro screen display switch (optimistic + op=0xA1)
+        # A missing display echo must not manufacture a successful state.
+        self.assertFalse(switches[2]._attr_entity_registry_enabled_default)
+        self.assertEqual(switches[2]._attr_name, "屏幕显示用电量")
+        with self.assertRaises(TimeoutError):
+            await client.async_set_panel_show_item(k8, 4, False, timeout=0.01)
+        self.assertIsNone(switches[0].is_on)
+
+        async def _echo_display(raw: bytes) -> None:
+            sent_frames.append(raw)
+            ack = build_5a(1, 0x90, bytes.fromhex(k8 + "FFFE011F62000001A1020400000000000000000000"))
+            await client._handle_frame(parser.feed(ack)[0])
+
+        client._send_raw = _echo_display  # type: ignore[method-assign]
         sent_frames.clear()
-        await switches[0].async_turn_off()  # show_time = False (wait_ack timeout -> ok)
+        await switches[0].async_turn_off()
+        client._send_raw = _capture_raw  # type: ignore[method-assign]
         self.assertEqual(sent_frames[0][23], 0xA1)
         self.assertEqual(sent_frames[0][24], 0x02)  # OFF
         self.assertEqual(sent_frames[0][25], 0x04)  # TIME
         self.assertIs(switches[0].is_on, False)
 
-        # Read-only mode blocks display rule writes, while time sync button stays allowed
+        # Read-only mode blocks display rules and manual clock writes.
         runtime.read_only = True
         with self.assertRaises(ha_exc):
             await selects[0].async_select_option("始终显示")
@@ -1531,7 +2585,9 @@ class TestK8ProTimeAndDisplayRules(unittest.IsolatedAsyncioTestCase):
             await lights[0].async_turn_off()
         with self.assertRaises(ha_exc):
             await switches[0].async_turn_on()
-        await btn.async_press()  # clock sync remains safe & allowed
+        with self.assertRaisesRegex(ha_exc, "只读"):
+            await btn.async_press()
+        self.assertEqual(client.state.time_sync_count, 1)
 
 
 class TestK8ProKeyAndClimateBindings(unittest.IsolatedAsyncioTestCase):
@@ -2017,6 +3073,52 @@ class TestDiagnosticsDebugLoggingAndCompat(unittest.IsolatedAsyncioTestCase):
         finally:
             ha_clim.ClimateEntity = orig_climate_cls
             importlib.reload(clim_mod)
+
+    def test_passive_ac_controller_report_and_late_zone(self) -> None:
+        from custom_components.thinkhome_p9s import ThinkHomeRuntime
+        from custom_components.thinkhome_p9s.climate import DynamicClimateManager
+        from custom_components.thinkhome_p9s.diagnostics import build_diagnostics_payload
+
+        client = P9SClient("192.0.2.55", 3030)
+        runtime = ThinkHomeRuntime(client=client, coord_id="001AC10499998888", read_only=True)
+        entry = types.SimpleNamespace(entry_id="ac", options={})
+        tid = "162BE40DEEEE0001"
+        parser = StreamParser5A()
+        added = []
+        manager = DynamicClimateManager(runtime, added.extend)
+
+        def report(body: str) -> list:
+            data = bytes.fromhex(tid + "FFFE01" + body)
+            frame = parser.feed(build_5a(0, 0x90, data))[0]
+            events = client.state.apply_frame(frame)
+            manager.sync_live_entities()
+            return events
+
+        for other in ("1F91000001DA16010300", "1F91000001DA1501", "1F91000002DA15010300"):
+            self.assertEqual(report(other), [])
+        self.assertFalse(client.state.ac_da_reports)
+        self.assertEqual(report("1F91000001DA15010300"), [])
+        self.assertFalse(added)
+        self.assertFalse(client.state.ac_zones)
+        # The generic sample cache can be overwritten by a different 91 operation.
+        report("1F91000001DB00000001")
+        for route in range(1, 6):
+            report(f"81150000{route:02X}00000101")
+        report("811500000600000100")
+        self.assertEqual(len(added), 5)
+        client.state.ac_session_routes.clear()
+        report("111500000700004018")  # control echo for a different zone
+        report("811500000800000100")  # empty slot
+        self.assertFalse(client.state.ac_session_routes)
+        report("811500000600004018")
+        self.assertEqual([e._route for e in added], [1, 2, 3, 4, 5, 6])
+        diag = build_diagnostics_payload(runtime, entry)
+        self.assertNotIn(tid, str(diag))
+        terminal = diag["terminals"][0]
+        self.assertEqual(terminal["ac_routes"], [1, 2, 3, 4, 5, 6, 7, 8])
+        self.assertEqual(terminal["ac_routes_last_session"], [6])
+        self.assertEqual(terminal["ac_last_da_report"]["payload_hex"], "010300")
+        self.assertTrue(terminal["ac_last_da_report"]["last_ts"])
 
     async def test_diagnostics_export_redaction_and_debug_frame_logging(self) -> None:
         import logging

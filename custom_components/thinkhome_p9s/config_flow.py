@@ -11,6 +11,7 @@ from homeassistant.const import CONF_HOST, CONF_PORT
 from homeassistant.core import callback
 
 from .const import (
+    CONF_AC_SCAN_ONCE,
     CONF_COORD_ID,
     CONF_READ_ONLY,
     CONF_RESCAN_NOW,
@@ -116,7 +117,9 @@ class ThinkHomeP9SConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             try:
                 coord_id = await async_probe_p9s(host, port, timeout=10.0)
             except (ConnectionError, OSError, TimeoutError) as err:
-                _LOGGER.warning("Probe to ThinkHome P9S %s:%s failed: %s", host, port, err)
+                _LOGGER.warning(
+                    "Probe to ThinkHome P9S %s:%s failed: %s", host, port, str(err) or type(err).__name__
+                )
                 errors["base"] = "cannot_connect"
             except Exception:  # noqa: BLE001
                 _LOGGER.exception("Unexpected error probing ThinkHome P9S %s:%s", host, port)
@@ -193,6 +196,7 @@ class ThinkHomeP9SOptionsFlow(config_entries.OptionsFlow):
                     CONF_RESCAN_NOW,
                     default=False,
                 ): bool,
+                vol.Optional(CONF_AC_SCAN_ONCE, default=False): bool,
             }
         )
         return self.async_show_form(step_id="init", data_schema=schema)

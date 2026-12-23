@@ -167,24 +167,24 @@ query_device:
 
 sync_time:
   name: 同步网关与 K8pro 面板时间
-  description: 通过 CMD 0x08 sub 3 将本地时间推送给 P9S 网关并广播到全部 K8pro 墙壁面板。
+  description: 向 P9S 发送 HA 所在时区的时间，由网关广播。没有面板时钟回读，请在屏幕上核对。
   fields:
     coord_id:
       name: 网关 Coord ID（可选）
-      description: 留空则同步全部已连接的 P9S 网关
+      description: 留空同步全部网关。若其中有只读网关，请指定可写网关，否则不发送。
       required: false
       selector:
         text:
     datetime:
       name: 指定时间（可选，ISO 格式）
-      description: 留空默认使用 Home Assistant 当前本地时间（例如 2026-12-02T18:30:00）
+      description: 留空使用 HA 当前本地时间；带时区的输入会转换至 HA 时区，无时区按本地时间处理。
       required: false
       selector:
         text:
 
 set_panel_display:
   name: 设置 K8pro 面板屏幕显示项
-  description: 按单个 K8pro 面板独立开关屏幕轮播内容（时间、温度、电量，family 0x62 op=0xA1）。
+  description: 按单个 K8pro 面板独立开关屏幕轮播内容（时间、温度、用电量）。用电量为实验性开关，不提供能耗数据或周期绑定。
   fields:
     tid:
       name: K8pro 终端 TID
@@ -203,7 +203,7 @@ set_panel_display:
       selector:
         boolean:
     show_power:
-      name: 屏幕显示电量
+      name: 屏幕显示用电量（实验性）
       required: false
       selector:
         boolean:

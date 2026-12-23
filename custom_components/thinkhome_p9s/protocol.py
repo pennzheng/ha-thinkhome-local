@@ -196,9 +196,18 @@ def build_cmd0a_bind(tid_hex: str, seq: int = 3, *, online: bool = True) -> byte
     return build_5a(seq, 0x0A, tid + b"\x00\x00" + (b"\x01" if online else b"\x00"))
 
 
-def build_cmd16_heartbeat_ack(seq: int) -> bytes:
-    """CMD 0x16: Heartbeat ACK (DATA=0xE9) in response to P9S CMD 0x04."""
-    return build_5a(seq, 0x16, b"\xe9")
+def build_cmd06_heartbeat_ack(seq: int) -> bytes:
+    """Alternate ACK on 1.29.1. F9 is the data byte, followed by checksum 00."""
+    return build_5a(seq, 0x06, b"\xf9")
+
+
+def build_cmd16_heartbeat_ack(seq: int, *, short: bool = False) -> bytes:
+    """Both forms put E9 immediately after CMD16 on FW 1.29.1.
+
+    In the short form E9 is the checksum. Keep the field-tested data
+    byte plus checksum 00 by default. The client adapts per gateway.
+    """
+    return build_5a(seq, 0x16, b"" if short else b"\xe9")
 
 
 def build_cmdfe_discovery(
@@ -927,6 +936,7 @@ class DimmerState:
     brightness: int | None = None  # 0..100
     cct_kelvin: int | None = None  # 2700..6500
     mode: int | None = None
+    last_nonzero_pct: int | None = None
 
 
 @dataclass
@@ -938,6 +948,13 @@ class RGBWState:
     brightness: int | None = None  # 0..100
     cct_kelvin: int | None = None
     mode: int | None = None
+
+
+def valid_ac_report(route: int, op: int, val: int) -> bool:
+    """Positive evidence from a single report, independent of cached state."""
+    return 1 <= route <= 64 and val > 0 and op in (
+        0x01, AC_OP_POWER, AC_OP_MODE, AC_OP_TARGET_TEMP, AC_OP_ROOM_TEMP
+    )
 
 
 @dataclass
@@ -1126,6 +1143,12 @@ class P9SStateStore:
     gateway_time: dict[str, int] | None = None
     last_time_sync_iso: str | None = None
     time_sync_count: int = 0
+    clock_sent_at: str | None = None
+    clock_source: str | None = None
+    gateway_report_at: str | None = None
+    gateway_offset_seconds: int | None = None
+    gateway_report_after_send: bool = False
+    gateway_report_prior_send_at: str | None = None
     bound_terminals: dict[str, dict[str, Any]] = field(default_factory=dict)
     discovered_terminals: dict[str, DiscoveredTerminal] = field(default_factory=dict)
     switches: dict[tuple[str, int], bool] = field(default_factory=dict)
@@ -1142,6 +1165,10 @@ class P9SStateStore:
     panel_learning_target: dict[str, Any] | None = None
     last_panel_button_event: dict[str, Any] | None = None
     ac_zones: dict[tuple[str, int], ClimateZoneState] = field(default_factory=dict)
+    # Keep passive controller reports separate from zone state and command ACKs.
+    ac_da_reports: dict[str, dict[str, Any]] = field(default_factory=dict)
+    ac_session_routes: dict[str, set[int]] = field(default_factory=dict)
+    known_ac_routes: set[tuple[str, int]] = field(default_factory=set)
     floor_zones: dict[tuple[str, int], ClimateZoneState] = field(default_factory=dict)
     fresh_airs: dict[tuple[str, int], FreshAirState] = field(default_factory=dict)
     music_zones: dict[tuple[str, int], MusicZoneState] = field(default_factory=dict)
@@ -1214,6 +1241,33 @@ class P9SStateStore:
             except (KeyError, TypeError, ValueError):
                 continue
 
+    def record_gateway_clock(self, received_at: datetime) -> None:
+        """Compare a gateway sample to HA wall time, never to the panel display."""
+        self.gateway_report_at = received_at.isoformat(timespec="seconds")
+        self.gateway_report_after_send = self.clock_sent_at is not None
+        self.gateway_report_prior_send_at = self.clock_sent_at
+        self.gateway_offset_seconds = None
+        if not self.gateway_time:
+            return
+        try:
+            sample = datetime(**{k: v for k, v in self.gateway_time.items() if k != "weekday"})
+        except ValueError:
+            return  # Uninitialized gateways can send a zero date.
+        if 1970 <= sample.year <= 2099:
+            local = received_at.replace(tzinfo=None, microsecond=0)
+            self.gateway_offset_seconds = int((sample - local).total_seconds())
+
+    def clock_diagnostics(self) -> dict[str, Any]:
+        return {
+            "clock_sent_at": self.clock_sent_at,
+            "clock_source": self.clock_source,
+            "gateway_report_at": self.gateway_report_at,
+            "gateway_offset_seconds": self.gateway_offset_seconds,
+            "gateway_report_after_send": self.gateway_report_after_send,
+            "gateway_report_prior_send_at": self.gateway_report_prior_send_at,
+            "panel_clock_status": "no_readback",
+        }
+
     def apply_frame(self, frame: Frame5A) -> list[dict[str, Any]]:
         """Update store from a Frame5A and return structured change events."""
         self.rx_frame_count += 1
@@ -1268,7 +1322,10 @@ class P9SStateStore:
             elif subtype == 2 and len(payload) >= 5:
                 self.fw_version = f"{payload[2]}.{payload[3]}.{payload[4]}"
                 events.append({"type": "gateway_fw", "fw_version": self.fw_version})
-            elif subtype == 3 and len(payload) >= 8:
+            elif (
+                subtype == 3 and d[8] == 0 and plen == 8 and len(d) == 19
+                and (self.coord_id is None or self.coord_id == tid)
+            ):
                 dt_info = decode_p9s_datetime(payload)
                 self.gateway_time = dt_info
                 events.append({"type": "time_request", "tid": tid, "time": dt_info})
@@ -1452,6 +1509,18 @@ class P9SStateStore:
         route = body[2]
         attr = body[3:]
 
+        # P9S 1.29.1 translates the AC controller's F4 item to 1F/91/DA/15.
+        # The fixed 01 is not a zone. No verified brand or protocol lookup yet.
+        if (
+            sub_cmd == 0x1F and family == FAM_F1F2 and route == 1
+            and len(attr) == 5 and attr[:2] == bytes((0xDA, FAM_AC))
+        ):
+            self.ac_da_reports[tid] = {
+                "payload_hex": attr[2:].hex().upper(),
+                "last_ts": now_iso,
+            }
+            return events
+
         # 1. Switch / relay status: family 0x11
         if sub_cmd in _STATE_SUBCMDS and family == FAM_SWITCH and len(attr) >= 4:
             is_on = attr[3] != 0
@@ -1488,6 +1557,8 @@ class P9SStateStore:
                     lv = min(100, val)
                     dm.brightness = lv
                     dm.on = lv > 0
+                    if 1 <= val <= 100:
+                        dm.last_nonzero_pct = val
             elif op in (DIM_OP_CCT, DIM_OP_AUX_CCT, 0xA0) and len(attr) >= 5:
                 val = (attr[3] << 8) | attr[4]
                 dm.cct_kelvin = val
@@ -1594,6 +1665,10 @@ class P9SStateStore:
 
         # 5. Central AC / VRF: family 0x15
         if sub_cmd in _STATE_SUBCMDS and family == FAM_AC and len(attr) >= 4:
+            valid_report = sub_cmd == 0x81 and valid_ac_report(route, attr[2], attr[3])
+            if valid_report:
+                self.ac_session_routes.setdefault(tid, set()).add(route)
+                self.known_ac_routes.add((tid, route))
             is_new_route = (tid, route) not in self.ac_zones
             zone = self.ac_zones.setdefault((tid, route), ClimateZoneState())
             if route not in term.ac_routes:
@@ -1615,7 +1690,10 @@ class P9SStateStore:
                 zone.room_temp_c = float(val)
             else:
                 return events
-            events.append({"type": "ac_zone", "tid": tid, "route": route, "op": op, "val": val, "is_new": is_new_route})
+            events.append({
+                "type": "ac_zone", "tid": tid, "route": route, "op": op, "val": val,
+                "is_new": is_new_route, "valid_report": valid_report,
+            })
             return events
 
         # 6. Central floor heating: family 0x16 (op=0x04 wire polarity inverted: 0=ON, 1=OFF)
@@ -1836,8 +1914,8 @@ class P9SStateStore:
                         }
                     )
                 return events
-            if op == PANEL_OP_SHOW_ITEM:
-                enabled = attr[1] != 0x02
+            if op == PANEL_OP_SHOW_ITEM and attr[1] in (1, 2):
+                enabled = attr[1] == 1
                 item = attr[2]
                 pd = self.panel_displays.setdefault(tid, PanelDisplayState())
                 if item == PANEL_ITEM_POWER:

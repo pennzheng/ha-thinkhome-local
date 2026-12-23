@@ -22,10 +22,15 @@ async def async_setup_entry(
 ) -> None:
     runtime = get_runtime(hass, entry)
     async_add_entities([ThinkHomeSyncTimeButton(runtime)])
+    ac_added = False
     floor_added: set[tuple[str, int]] = set()
 
     def add_buttons() -> None:
+        nonlocal ac_added
         new: list[ButtonEntity] = []
+        if not ac_added and runtime.client.ac_refresh_targets:
+            ac_added = True
+            new.append(ThinkHomeRediscoverACButton(runtime))
         for tid, term in runtime.terminals.items():
             if term.hw_type != HW_TYPE_P9X_DN:
                 continue
@@ -69,6 +74,31 @@ class ThinkHomeUnlockFloorPanelButton(ThinkHomeEntity, ButtonEntity):
             raise HomeAssistantError(f"未收到地暖分区 #{self._route} 的解锁确认，请在墙上面板试调温度")
 
 
+class ThinkHomeRediscoverACButton(ThinkHomeEntity, ButtonEntity):
+    """Request new status from this gateway's live AC terminals."""
+
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_icon = "mdi:air-conditioner"
+
+    def __init__(self, runtime: ThinkHomeRuntime) -> None:
+        super().__init__(runtime, runtime.coord_id, "rediscover_ac", is_gateway=True)
+        self._attr_name = "重新发现空调分区"
+
+    @property
+    def available(self) -> bool:
+        scan = self._client.ac_scan
+        return bool(self._client.state.ready and self._client.ac_refresh_targets
+                    and not (scan and scan.status == "running"))
+
+    async def async_press(self) -> None:
+        if not self._runtime.write_allowed:
+            raise HomeAssistantError("当前为全局只读模式，未发送重新发现请求")
+        try:
+            await self._client.async_rediscover_ac()
+        except (OSError, ValueError) as err:
+            raise HomeAssistantError(str(err) or "网关未响应，重新发现中断") from err
+
+
 class ThinkHomeSyncTimeButton(ThinkHomeEntity, ButtonEntity):
     """Push Home Assistant's local time to P9S & K8pro wall panels via CMD 0x08 sub 3."""
 
@@ -87,10 +117,13 @@ class ThinkHomeSyncTimeButton(ThinkHomeEntity, ButtonEntity):
             "last_time_sync": st.last_time_sync_iso,
             "time_sync_count": st.time_sync_count,
             "gateway_time": st.gateway_time,
+            **st.clock_diagnostics(),
         }
 
     async def async_press(self) -> None:
+        if not self._runtime.write_allowed:
+            raise HomeAssistantError("当前为全局只读模式，未发送校时指令")
         try:
-            await self._client.async_sync_time()
-        except (ConnectionError, TimeoutError, ValueError) as err:
-            raise HomeAssistantError(f"同步 P9S/K8pro 面板时间失败：{err}") from err
+            await self._client.async_sync_time(source="button")
+        except (OSError, ValueError) as err:
+            raise HomeAssistantError(f"发送 P9S 校时指令失败：{err}") from err

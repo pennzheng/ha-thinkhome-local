@@ -107,6 +107,21 @@ class DynamicSensorManager:
         new_specs: list[ThinkHomeSensorSpec] = []
         st = self._runtime.client.state
 
+        client = self._runtime.client
+        if client.ac_scan is not None:
+            self._maybe_add_extra(
+                new_specs,
+                ThinkHomeSensorSpec(
+                    self._runtime.coord_id,
+                    "ac_scan",
+                    "空调分区扫描",
+                    lambda _: client.ac_scan.summary if client.ac_scan else None,
+                    entity_category=EntityCategory.DIAGNOSTIC,
+                    is_gateway=True,
+                    attrs_fn=lambda _: client.ac_scan.snapshot() if client.ac_scan else {},
+                ),
+            )
+
         for tid, term in list(self._runtime.terminals.items()):
             # 1. Core environmental sensors (K8pro, 8-in-1 env monitor, or family 0x32)
             if tid not in self._env_created and (

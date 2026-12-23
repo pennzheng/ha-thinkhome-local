@@ -19,6 +19,7 @@ from homeassistant.helpers.restore_state import RestoreEntity
 from . import ThinkHomeRuntime, get_runtime
 from .const import (
     BREAKER_HW_TYPES,
+    HW_TYPE_P4DC,
     HW_TYPE_P8C,
     HW_TYPE_RELAY_8CH_A,
     PANEL_HW_TYPES,
@@ -32,7 +33,7 @@ from .entity import ThinkHomeEntity
 _PANEL_DISPLAY_ITEMS: tuple[tuple[int, str, str, str], ...] = (
     (PANEL_ITEM_TIME, "panel_show_time", "屏幕显示时间", "mdi:clock-digital"),
     (PANEL_ITEM_TEMP, "panel_show_temp", "屏幕显示温度", "mdi:thermometer"),
-    (PANEL_ITEM_POWER, "panel_show_power", "屏幕显示电量", "mdi:lightning-bolt"),
+    (PANEL_ITEM_POWER, "panel_show_power", "屏幕显示用电量", "mdi:lightning-bolt"),
 )
 
 
@@ -57,7 +58,7 @@ class DynamicSwitchManager:
                 is_p9c = term.hw_type in BREAKER_HW_TYPES
                 is_unknown_single_relay = (
                     term.hw_type not in BREAKER_HW_TYPES
-                    and term.hw_type not in (HW_TYPE_P8C, HW_TYPE_RELAY_8CH_A)
+                    and term.hw_type not in (HW_TYPE_P4DC, HW_TYPE_P8C, HW_TYPE_RELAY_8CH_A)
                     and term.switch_channels == [1]
                     and term.hw_type is not None
                 )
@@ -166,6 +167,7 @@ class ThinkHomePanelDisplaySwitch(ThinkHomeEntity, RestoreEntity, SwitchEntity):
     ) -> None:
         super().__init__(runtime, tid, unique_suffix)
         self._item = item
+        self._attr_entity_registry_enabled_default = item != PANEL_ITEM_POWER
         self._attr_name = name
         self._attr_icon = icon
         self._restored_on: bool | None = None
@@ -199,6 +201,9 @@ class ThinkHomePanelDisplaySwitch(ThinkHomeEntity, RestoreEntity, SwitchEntity):
         return {
             "terminal_id": self._tid,
             "panel_item": self._item,
+            "state_source": "gateway" if self._live_state() is not None else (
+                "restored" if self._restored_on is not None else "unknown"
+            ),
             "write_allowed": self._runtime.write_allowed,
         }
 

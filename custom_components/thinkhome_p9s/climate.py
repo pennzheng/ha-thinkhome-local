@@ -111,19 +111,10 @@ class DynamicClimateManager:
                         self._floor_created.add((tid, route))
                         new_entities.append(ThinkHomeFloorHeatZone(self._runtime, tid, route))
 
-        for (tid, route), zone in list(st.ac_zones.items()):
-            # Filter out phantom/unused VRV slots (which emit all-zero state with online=False).
-            # Accept any zone reporting real temp, online=True, power_on=True, or non-zero HVAC mode.
-            has_real_data = (
-                (zone.room_temp_c is not None and zone.room_temp_c > 0)
-                or (zone.target_temp_c is not None and zone.target_temp_c > 0)
-                or zone.online is True
-                or zone.power_on is True
-                or (zone.mode is not None and zone.mode > 0)
-            )
-            if has_real_data and (tid, route) not in self._ac_created:
-                self._ac_created.add((tid, route))
-                new_entities.append(ThinkHomeACZone(self._runtime, tid, route))
+        # Only valid spontaneous reports and registry restoration add to this set.
+        for tid, route in sorted(st.known_ac_routes - self._ac_created):
+            self._ac_created.add((tid, route))
+            new_entities.append(ThinkHomeACZone(self._runtime, tid, route))
 
         for tid, route in list(st.floor_zones.keys()):
             if (tid, route) not in self._floor_created:
@@ -142,6 +133,7 @@ class DynamicClimateManager:
             key = (tid.upper(), route)
             if key not in self._ac_created:
                 self._ac_created.add(key)
+                self._runtime.client.state.known_ac_routes.add(key)
                 new_entities.append(ThinkHomeACZone(self._runtime, key[0], route))
         if new_entities:
             self._async_add_entities(new_entities)

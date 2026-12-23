@@ -25,9 +25,8 @@ from . import ThinkHomeRuntime, get_runtime
 from .const import (
     BREAKER_HW_TYPES,
     DIMMER_HW_TYPES,
-    HW_TYPE_DIMMER_4CH,
-    HW_TYPE_DIMMER_8CH,
     HW_TYPE_DIMMER_CCT,
+    HW_TYPE_P4DC,
     HW_TYPE_P8C,
     HW_TYPE_RELAY_8CH_A,
     HW_TYPE_RGBW_2CH,
@@ -66,29 +65,27 @@ class DynamicLightManager:
                     if key not in self._created:
                         self._created.add(key)
                         new_entities.append(ThinkHomeLight(self._runtime, tid, ch))
-            elif term.hw_type not in BREAKER_HW_TYPES and len(term.switch_channels) > 1:
+            elif (
+                term.hw_type != HW_TYPE_P4DC
+                and term.hw_type not in BREAKER_HW_TYPES
+                and len(term.switch_channels) > 1
+            ):
                 for ch in sorted(term.switch_channels):
                     key = (tid, ch)
                     if key not in self._created:
                         self._created.add(key)
                         new_entities.append(ThinkHomeLight(self._runtime, tid, ch))
 
-            # 2. Seed known dimmer hardware channels (0x12)
-            if term.hw_type == HW_TYPE_DIMMER_4CH:
-                for ch in range(1, 5):
+            # Seed fixed channels on the hardware report, even before the first brightness poll.
+            if term.hw_type in DIMMER_HW_TYPES and term.profile is not None:
+                for ch in range(1, term.profile.channels + 1):
                     if (tid, ch) not in self._dimmer_created:
                         self._dimmer_created.add((tid, ch))
-                        new_entities.append(ThinkHomeDimmerLight(self._runtime, tid, ch, supports_cct=False))
-            elif term.hw_type == HW_TYPE_DIMMER_8CH:
-                for ch in range(1, 9):
-                    if (tid, ch) not in self._dimmer_created:
-                        self._dimmer_created.add((tid, ch))
-                        new_entities.append(ThinkHomeDimmerLight(self._runtime, tid, ch, supports_cct=False))
-            elif term.hw_type == HW_TYPE_DIMMER_CCT:
-                for ch in (1, 2):
-                    if (tid, ch) not in self._dimmer_created:
-                        self._dimmer_created.add((tid, ch))
-                        new_entities.append(ThinkHomeDimmerLight(self._runtime, tid, ch, supports_cct=True))
+                        new_entities.append(
+                            ThinkHomeDimmerLight(
+                                self._runtime, tid, ch, supports_cct=term.hw_type == HW_TYPE_DIMMER_CCT
+                            )
+                        )
 
             # 3. Seed known RGBW hardware routes (0x19 / 0x000D)
             if term.hw_type == HW_TYPE_RGBW_2CH:
@@ -103,7 +100,7 @@ class DynamicLightManager:
                 self._dimmer_created.add((tid, ch))
                 term = self._runtime.terminals.get(tid)
                 supports_cct = dm.cct_kelvin is not None or (
-                    term is not None and term.hw_type in DIMMER_HW_TYPES
+                    term is not None and term.hw_type in DIMMER_HW_TYPES and term.hw_type != HW_TYPE_P4DC
                 )
                 new_entities.append(ThinkHomeDimmerLight(self._runtime, tid, ch, supports_cct=supports_cct))
 
@@ -264,11 +261,23 @@ class ThinkHomeDimmerLight(ThinkHomeEntity, LightEntity):
         try:
             bri_255 = kwargs.get(ATTR_BRIGHTNESS)
             cct = kwargs.get(ATTR_COLOR_TEMP_KELVIN)
+            term = self._runtime.terminals.get(self._tid)
+            is_p4dc = term is not None and term.hw_type == HW_TYPE_P4DC
+            if is_p4dc and cct is not None:
+                raise HomeAssistantError("P4DC 只支持亮度调节，无法设置色温")
             if bri_255 is not None:
                 pct = max(1, min(100, int(round(float(bri_255) * 100 / 255))))
+                if is_p4dc and bri_255 == 0:
+                    pct = 0
                 await self._client.async_set_dimmer_brightness(self._tid, self._channel, pct, wait_ack=False)
             elif cct is None:
-                await self._client.async_set_dimmer_brightness(self._tid, self._channel, 0xFF, wait_ack=False)
+                # A 0xFF echo gives no actual brightness. For P4DC use the
+                # same absolute percentage as the slider on this channel.
+                level = 0xFF
+                if is_p4dc:
+                    dm = self._dimmer()
+                    level = dm.last_nonzero_pct if dm and dm.last_nonzero_pct else 100
+                await self._client.async_set_dimmer_brightness(self._tid, self._channel, level, wait_ack=False)
             if cct is not None:
                 await self._client.async_set_dimmer_cct(self._tid, self._channel, int(cct), wait_ack=False)
         except ConnectionError as err:
