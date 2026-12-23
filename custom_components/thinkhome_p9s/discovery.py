@@ -106,8 +106,8 @@ async def async_probe_p9s(
     try:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
-        for attempt in range(3):
-            writer.write(build_cmd02_challenge(seq=attempt + 1))
+        for _ in range(3):
+            writer.write(build_cmd02_challenge(seq=0))
             await writer.drain()
             step_end = min(deadline, loop.time() + 2.2)
             while True:
@@ -301,19 +301,10 @@ async def async_discover_p9s_devices(
 
     store = P9SStateStore()
     parser = StreamParser5A()
-    seq = 1
     bound_sent: set[str] = set()
     bind_queue: list[str] = []
     discovery_opened = False
     discovery_closed = False
-
-    def _next_seq() -> int:
-        nonlocal seq
-        val = seq & 0xFF
-        seq = (seq + 1) & 0xFF
-        if seq == 0:
-            seq = 1
-        return val
 
     async def _send(raw: bytes) -> None:
         writer.write(raw)
@@ -325,7 +316,7 @@ async def async_discover_p9s_devices(
             if tid in bound_sent:
                 continue
             bound_sent.add(tid)
-            await _send(build_cmd0a_bind(tid, _next_seq(), online=True))
+            await _send(build_cmd0a_bind(tid, 0, online=True))
             await asyncio.sleep(0.12)
 
     async def _pump(duration: float, stop_cond: Callable[[], bool] | None = None) -> bool:
@@ -346,7 +337,7 @@ async def async_discover_p9s_devices(
                 raise ConnectionError("P9S closed TCP connection during discovery")
             for frame in parser.feed(chunk):
                 if frame.cmd == 0x04:
-                    await _send(build_cmd16_heartbeat_ack(_next_seq()))
+                    await _send(build_cmd16_heartbeat_ack(0))
                 events = store.apply_frame(frame)
                 for ev in events:
                     if ev.get("type") == "discovered":
@@ -360,29 +351,29 @@ async def async_discover_p9s_devices(
     try:
         # Step 1: CMD 0x02 -> CMD 0x03 (obtain coord_id)
         for _ in range(3):
-            await _send(build_cmd02_challenge(_next_seq()))
+            await _send(build_cmd02_challenge(0))
             if await _pump(2.5, stop_cond=lambda: store.coord_id is not None):
                 break
         if not store.coord_id:
             raise TimeoutError(f"No CMD 0x03 auth response from {host}:{port}")
 
         # Step 2: Open RAM discovery flag *0x200001C6 = 1 BEFORE CMD 0x05
-        await _send(build_cmdfe_discovery(store.coord_id, enable=True, seq=_next_seq()))
+        await _send(build_cmdfe_discovery(store.coord_id, enable=True, seq=0))
         discovery_opened = True
         await _pump(0.3)
 
         # Step 3: CMD 0x05(0x01) -> zeroes RAM present flags & launches RS-485 F0 sweep
-        await _send(build_cmd05_login_ok(_next_seq()))
+        await _send(build_cmd05_login_ok(0))
         await _pump(0.45)
 
         # Idempotent reinforcement right after CMD 0x05
-        await _send(build_cmdfe_discovery(store.coord_id, enable=True, seq=_next_seq()))
+        await _send(build_cmdfe_discovery(store.coord_id, enable=True, seq=0))
 
         # Step 4: Collect all CMD 0x09 sub-device reports & auto-bind via CMD 0x0A
         await _pump(scan_seconds)
 
         # Step 5: Close discovery flag cleanly (*0x200001C6 = 0)
-        await _send(build_cmdfe_discovery(store.coord_id, enable=False, seq=_next_seq()))
+        await _send(build_cmdfe_discovery(store.coord_id, enable=False, seq=0))
         discovery_closed = True
 
         # Step 6: Brief passive telemetry window (captures P8C/P9C initial ON/OFF & AC routes)
@@ -391,7 +382,7 @@ async def async_discover_p9s_devices(
     finally:
         if discovery_opened and not discovery_closed and store.coord_id:
             try:
-                await _send(build_cmdfe_discovery(store.coord_id, enable=False, seq=_next_seq()))
+                await _send(build_cmdfe_discovery(store.coord_id, enable=False, seq=0))
             except Exception:  # noqa: BLE001
                 pass
         writer.close()

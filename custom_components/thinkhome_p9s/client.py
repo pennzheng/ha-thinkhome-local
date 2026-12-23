@@ -27,6 +27,7 @@ from .const import (
     CURTAIN_VAL_OPEN,
     CURTAIN_VAL_STOP,
     DEFAULT_DISCOVERY_WINDOW_SECONDS,
+    HW_TYPE_P4DC,
     HW_TYPE_P9S,
     PANEL_BIND_OP_BIND,
     PANEL_BIND_OP_CANCEL_LEARN,
@@ -77,12 +78,6 @@ from .protocol import (
     FLOOR_OP_POWER,
     FLOOR_OP_TARGET_TEMP,
     Frame5A,
-    MUS_OP_MUTE,
-    MUS_OP_PLAY_MODE,
-    MUS_OP_POWER,
-    MUS_OP_SOURCE,
-    MUS_OP_TRANSPORT,
-    MUS_OP_VOLUME,
     P9SStateStore,
     PanelClimateBinding,
     PanelKeyBinding,
@@ -119,7 +114,7 @@ from .protocol import (
     build_cmd10_rgbw,
     build_cmd10_security_cfg,
     build_cmd10_single_power,
-    build_cmd06_heartbeat_ack,
+    build_ebrain_heartbeat_ack,
     build_cmd16_heartbeat_ack,
     build_cmdfe_discovery,
     panel_rgb_7to8,
@@ -200,6 +195,7 @@ class _HeartbeatSession:
             "normal_writes": self.normal_writes,
             "short_writes": self.short_writes,
             "cmd06_writes": self.cmd06_writes,
+            "cmd06_format": "ebrain_8byte",
             "last_ac_status_s": offset(self.last_ac_status),
             "last_heartbeat_s": offset(self.last_beat),
             "last_rx_s": offset(self.last_rx),
@@ -270,7 +266,6 @@ class P9SClient:
         self.control_reconnects = 0
         self._tx_lock = asyncio.Lock()
         self._writer: asyncio.StreamWriter | None = None
-        self._seq = 1
         self._session_bound: set[str] = set()
         self._session_was_ready = False
         self._in_discovery_window = False
@@ -365,13 +360,6 @@ class P9SClient:
             except Exception:  # noqa: BLE001
                 _LOGGER.exception("Error in ThinkHome P9S event listener")
 
-    def _next_seq(self) -> int:
-        val = self._seq & 0xFF
-        self._seq = (self._seq + 1) & 0xFF
-        if self._seq == 0:
-            self._seq = 1
-        return val
-
     async def start(self) -> None:
         """Start background connection + keepalive task."""
         if self._task is not None and not self._task.done():
@@ -444,7 +432,7 @@ class P9SClient:
             for tid in sorted(targets):
                 if writer is not self._writer or not self.state.ready:
                     raise ConnectionError("刷新时网关断开")
-                await self._send_raw(build_cmd0a_bind(tid, self._next_seq()), manual_refresh=True)
+                await self._send_raw(build_cmd0a_bind(tid, 0), manual_refresh=True)
             if scan.status != "running" or writer is not self._writer or writer.is_closing():
                 raise ConnectionError("刷新时网关断开")
             self._ac_refresh_timer = asyncio.get_running_loop().call_later(
@@ -518,7 +506,7 @@ class P9SClient:
                     raise ConnectionError("网关身份不匹配，未发送控制指令")
             if _LOGGER.isEnabledFor(logging.DEBUG) and len(raw) >= 5 and raw[4] not in (0x06, 0x16):
                 _LOGGER.debug(
-                    "P9S TX cmd=0x%02X seq=0x%02X raw=%s",
+                    "P9S TX cmd=0x%02X len_hi=0x%02X raw=%s",
                     raw[4],
                     raw[2],
                     raw.hex().upper(),
@@ -552,7 +540,7 @@ class P9SClient:
             fut = loop.create_future()
             self._pending_switch_acks.setdefault(key, []).append((on, fut))
 
-        frame = build_cmd10_single_power(self._next_seq(), tid_up, channel, on)
+        frame = build_cmd10_single_power(0, tid_up, channel, on)
         try:
             await self._send_raw(frame)
             if fut is None:
@@ -590,12 +578,7 @@ class P9SClient:
     ) -> bool:
         """Send a CMD 0x10 frame on a ready session and optionally wait for CMD 0x90 echo."""
         tid_up = tid.upper()
-        writer = self._writer
         await self._prepare_control(tid_up)
-        if self._writer is not writer:
-            # Login and terminal activation consumed sequence numbers. SEQ is
-            # outside the checksum, so only that field needs to be refreshed.
-            frame = frame[:2] + bytes([self._next_seq()]) + frame[3:]
 
         fut: asyncio.Future[bool] | None = None
         if wait_ack and ack_key is not None and expected_val is not None:
@@ -631,7 +614,7 @@ class P9SClient:
     ) -> bool:
         tid_up = tid.upper()
         val = 1 if on else 0
-        frame = build_cmd10_ac(self._next_seq(), tid_up, route, AC_OP_POWER, val)
+        frame = build_cmd10_ac(0, tid_up, route, AC_OP_POWER, val)
         return await self._send_cmd10_with_ack(
             tid_up,
             frame,
@@ -645,7 +628,7 @@ class P9SClient:
         self, tid: str, route: int, mode_val: int, *, wait_ack: bool = True, timeout: float = 4.0
     ) -> bool:
         tid_up = tid.upper()
-        frame = build_cmd10_ac(self._next_seq(), tid_up, route, AC_OP_MODE, mode_val)
+        frame = build_cmd10_ac(0, tid_up, route, AC_OP_MODE, mode_val)
         return await self._send_cmd10_with_ack(
             tid_up,
             frame,
@@ -659,7 +642,7 @@ class P9SClient:
         self, tid: str, route: int, fan_val: int, *, wait_ack: bool = True, timeout: float = 4.0
     ) -> bool:
         tid_up = tid.upper()
-        frame = build_cmd10_ac(self._next_seq(), tid_up, route, AC_OP_FAN, fan_val)
+        frame = build_cmd10_ac(0, tid_up, route, AC_OP_FAN, fan_val)
         return await self._send_cmd10_with_ack(
             tid_up,
             frame,
@@ -674,7 +657,7 @@ class P9SClient:
     ) -> bool:
         tid_up = tid.upper()
         val = max(16, min(32, int(round(temp_c))))
-        frame = build_cmd10_ac(self._next_seq(), tid_up, route, AC_OP_TARGET_TEMP, val)
+        frame = build_cmd10_ac(0, tid_up, route, AC_OP_TARGET_TEMP, val)
         return await self._send_cmd10_with_ack(
             tid_up,
             frame,
@@ -691,7 +674,7 @@ class P9SClient:
         # Firmware verified (0x08019864 L26561 & 0x08019618 L26283):
         # P9X-DN op=0x04 wire polarity is inverted: 0 -> RS-485 01 (ON), 1 -> RS-485 00 (OFF).
         val = 0 if on else 1
-        frame = build_cmd10_floor_heat(self._next_seq(), tid_up, route, FLOOR_OP_POWER, val)
+        frame = build_cmd10_floor_heat(0, tid_up, route, FLOOR_OP_POWER, val)
         return await self._send_cmd10_with_ack(
             tid_up,
             frame,
@@ -705,7 +688,7 @@ class P9SClient:
         self, tid: str, route: int, mode_val: int, *, wait_ack: bool = True, timeout: float = 4.0
     ) -> bool:
         tid_up = tid.upper()
-        frame = build_cmd10_floor_heat(self._next_seq(), tid_up, route, FLOOR_OP_MODE, mode_val)
+        frame = build_cmd10_floor_heat(0, tid_up, route, FLOOR_OP_MODE, mode_val)
         return await self._send_cmd10_with_ack(
             tid_up,
             frame,
@@ -721,7 +704,7 @@ class P9SClient:
         tid_up = tid.upper()
         clamped = max(5.0, min(35.0, round(temp_c * 2.0) / 2.0))
         val16 = int(round(clamped * 10.0))
-        frame = build_cmd10_floor_heat(self._next_seq(), tid_up, route, FLOOR_OP_TARGET_TEMP, val16)
+        frame = build_cmd10_floor_heat(0, tid_up, route, FLOOR_OP_TARGET_TEMP, val16)
         return await self._send_cmd10_with_ack(
             tid_up,
             frame,
@@ -735,7 +718,7 @@ class P9SClient:
         self, tid: str, route: int, lock_val: int, *, wait_ack: bool = True, timeout: float = 4.0
     ) -> bool:
         tid_up = tid.upper()
-        frame = build_cmd10_floor_heat(self._next_seq(), tid_up, route, FLOOR_OP_PANEL_LOCK, lock_val)
+        frame = build_cmd10_floor_heat(0, tid_up, route, FLOOR_OP_PANEL_LOCK, lock_val)
         return await self._send_cmd10_with_ack(
             tid_up,
             frame,
@@ -752,7 +735,7 @@ class P9SClient:
         tid_up = tid.upper()
         if value not in (CURTAIN_VAL_STOP, CURTAIN_VAL_CLOSE, CURTAIN_VAL_OPEN) and not (0 <= value <= 100):
             raise ValueError(f"curtain value must be 0..100 or 0xF0/0xF1/0xF2, got {value}")
-        frame = build_cmd10_curtain(self._next_seq(), tid_up, route, value, op=CURTAIN_OP_POSITION)
+        frame = build_cmd10_curtain(0, tid_up, route, value, op=CURTAIN_OP_POSITION)
         return await self._send_cmd10_with_ack(
             tid_up,
             frame,
@@ -768,7 +751,7 @@ class P9SClient:
         """Control venetian blind slat angle (family 0x21, op=0x20, 0..100)."""
         tid_up = tid.upper()
         val = max(0, min(100, int(tilt)))
-        frame = build_cmd10_curtain(self._next_seq(), tid_up, route, val, op=CURTAIN_OP_TILT)
+        frame = build_cmd10_curtain(0, tid_up, route, val, op=CURTAIN_OP_TILT)
         return await self._send_cmd10_with_ack(
             tid_up,
             frame,
@@ -782,7 +765,7 @@ class P9SClient:
         self, tid: str, route: int, wind_dir: int, *, wait_ack: bool = True, timeout: float = 4.0
     ) -> bool:
         tid_up = tid.upper()
-        frame = build_cmd10_ac(self._next_seq(), tid_up, route, AC_OP_WIND_DIR, wind_dir)
+        frame = build_cmd10_ac(0, tid_up, route, AC_OP_WIND_DIR, wind_dir)
         return await self._send_cmd10_with_ack(
             tid_up,
             frame,
@@ -795,10 +778,13 @@ class P9SClient:
     async def async_set_dimmer_brightness(
         self, tid: str, channel: int, level: int, *, wait_ack: bool = True, timeout: float = 3.5
     ) -> bool:
-        """Control family 0x12 dimmer brightness (0..100 or 0xFF restore-on)."""
+        """Keep the tested P4DC zero command. Other dimmers use AdjustRelayAct.Close."""
         tid_up = tid.upper()
-        val = 0xFF if level == 0xFF else max(0, min(100, int(level)))
-        frame = build_cmd10_dimmer(self._next_seq(), tid_up, channel, DIM_OP_BRIGHTNESS, val)
+        val = max(0, min(100, int(level)))
+        term = self.state.discovered_terminals.get(tid_up)
+        is_p4dc = term is not None and term.hw_type == HW_TYPE_P4DC
+        wire_level = 0xFF if val == 0 and not is_p4dc else val
+        frame = build_cmd10_dimmer(0, tid_up, channel, DIM_OP_BRIGHTNESS, wire_level)
         return await self._send_cmd10_with_ack(
             tid_up,
             frame,
@@ -814,7 +800,7 @@ class P9SClient:
         """Control family 0x12 CCT color temperature (2700..6500K)."""
         tid_up = tid.upper()
         k = max(2000, min(7000, int(kelvin)))
-        frame = build_cmd10_dimmer(self._next_seq(), tid_up, channel, DIM_OP_CCT, k)
+        frame = build_cmd10_dimmer(0, tid_up, channel, DIM_OP_CCT, k)
         return await self._send_cmd10_with_ack(
             tid_up,
             frame,
@@ -828,7 +814,7 @@ class P9SClient:
         self, tid: str, route: int, r: int, g: int, b: int, *, wait_ack: bool = False, timeout: float = 3.0
     ) -> bool:
         tid_up = tid.upper()
-        frame = build_cmd10_rgbw(self._next_seq(), tid_up, route, RGBW_OP_RGB, r & 0xFF, g & 0xFF, b & 0xFF)
+        frame = build_cmd10_rgbw(0, tid_up, route, RGBW_OP_RGB, r & 0xFF, g & 0xFF, b & 0xFF)
         return await self._send_cmd10_with_ack(tid_up, frame, wait_ack=wait_ack, timeout=timeout)
 
     async def async_set_rgbw_brightness(
@@ -836,7 +822,7 @@ class P9SClient:
     ) -> bool:
         tid_up = tid.upper()
         val = 0xFF if level == 0xFF else max(0, min(100, int(level)))
-        frame = build_cmd10_rgbw(self._next_seq(), tid_up, route, RGBW_OP_BRIGHTNESS, 0, 0, val)
+        frame = build_cmd10_rgbw(0, tid_up, route, RGBW_OP_BRIGHTNESS, 0, 0, val)
         return await self._send_cmd10_with_ack(
             tid_up,
             frame,
@@ -852,7 +838,7 @@ class P9SClient:
         """Control family 0x19 RGBW 2-byte CCT over sel=0x10 (op=0x02, DATA[20..21])."""
         tid_up = tid.upper()
         k = max(2000, min(7000, int(kelvin)))
-        frame = build_cmd10_rgbw(self._next_seq(), tid_up, route, RGBW_OP_TWO_BYTE, 0, (k >> 8) & 0xFF, k & 0xFF)
+        frame = build_cmd10_rgbw(0, tid_up, route, RGBW_OP_TWO_BYTE, 0, (k >> 8) & 0xFF, k & 0xFF)
         return await self._send_cmd10_with_ack(
             tid_up,
             frame,
@@ -866,7 +852,7 @@ class P9SClient:
         self, tid: str, route: int, op: int, value: int, *, wait_ack: bool = True, timeout: float = 4.0
     ) -> bool:
         tid_up = tid.upper()
-        frame = build_cmd10_fresh_air(self._next_seq(), tid_up, route, op, value)
+        frame = build_cmd10_fresh_air(0, tid_up, route, op, value)
         return await self._send_cmd10_with_ack(
             tid_up,
             frame,
@@ -880,7 +866,7 @@ class P9SClient:
         self, tid: str, route: int, op: int, value: int, *, wait_ack: bool = False, timeout: float = 3.5
     ) -> bool:
         tid_up = tid.upper()
-        frame = build_cmd10_music(self._next_seq(), tid_up, route, op, value)
+        frame = build_cmd10_music(0, tid_up, route, op, value)
         return await self._send_cmd10_with_ack(
             tid_up,
             frame,
@@ -895,13 +881,13 @@ class P9SClient:
     ) -> bool:
         """Write family 0x31 security config via sel=0x0F (24B DATA, FUN_08026d48)."""
         tid_up = tid.upper()
-        frame = build_cmd10_security_cfg(self._next_seq(), tid_up, zone, op, val16)
+        frame = build_cmd10_security_cfg(0, tid_up, zone, op, val16)
         return await self._send_cmd10_with_ack(tid_up, frame, wait_ack=wait_ack, timeout=timeout)
 
     async def async_set_f1_lock(self, tid: str, *, unlock: bool) -> bool:
         """Control smart door lock via sel=0x0F, family=0x91, d18=0xD1."""
         tid_up = tid.upper()
-        frame = build_cmd10_f1_lock(self._next_seq(), tid_up, unlock=unlock)
+        frame = build_cmd10_f1_lock(0, tid_up, unlock=unlock)
         ok = await self._send_cmd10_with_ack(tid_up, frame, wait_ack=False)
         if ok:
             st = self.state.f1_locks.setdefault((tid_up, 1), F1LockState())
@@ -913,18 +899,18 @@ class P9SClient:
         self, tid: str, family: int, channel: int, op: int = 0x01, param: int = 0x00
     ) -> bool:
         tid_up = tid.upper()
-        frame = build_cmd10_keypad_scene(self._next_seq(), tid_up, family, channel, op, param)
+        frame = build_cmd10_keypad_scene(0, tid_up, family, channel, op, param)
         return await self._send_cmd10_with_ack(tid_up, frame, wait_ack=False)
 
     async def async_set_curtain_group(self, tid: str, route: int, op: int, value: int) -> bool:
         tid_up = tid.upper()
-        frame = build_cmd10_curtain_group(self._next_seq(), tid_up, route, op, value)
+        frame = build_cmd10_curtain_group(0, tid_up, route, op, value)
         return await self._send_cmd10_with_ack(tid_up, frame, wait_ack=False)
 
     async def async_query_device(self, tid: str, family: int, route: int = 1, op: int = 0) -> bool:
         """Active read-only status query (0x21 op=0x90 or 0x22/0x39/0x62 sel=0x20)."""
         tid_up = tid.upper()
-        frame = build_cmd10_query(self._next_seq(), tid_up, family, route, op)
+        frame = build_cmd10_query(0, tid_up, family, route, op)
         return await self._send_cmd10_with_ack(tid_up, frame, wait_ack=False)
 
     async def async_send_raw(
@@ -941,7 +927,7 @@ class P9SClient:
     ) -> bool:
         """Send an arbitrary 22-byte CMD 0x10 passthrough frame."""
         tid_up = tid.upper()
-        frame = build_cmd10_raw(self._next_seq(), tid_up, sel, family, route, d18, d19, d20, d21)
+        frame = build_cmd10_raw(0, tid_up, sel, family, route, d18, d19, d20, d21)
         return await self._send_cmd10_with_ack(tid_up, frame, wait_ack=False)
 
     async def async_sync_time(
@@ -959,8 +945,12 @@ class P9SClient:
         now = sent_at if dt is None else dt
         if dt is not None and dt.tzinfo is not None:
             now = dt.astimezone(sent_at.tzinfo)
-        frame = build_cmd08_time_sync(self._next_seq(), coord_id, now)
+        # Prefer a valid gateway sample. A new or uninitialized RTC gets
+        # the Ebrain-Host representation, including Sunday = 0.
+        order = self.state.gateway_year_order or "big"
+        frame = build_cmd08_time_sync(0, coord_id, now, year_order=order)
         await self._send_raw(frame)
+        self.state.clock_sent_year_order = order
         self.state.last_time_sync_iso = now.isoformat(timespec="seconds")
         self.state.clock_sent_at = sent_at.isoformat(timespec="seconds")
         self.state.clock_source = source
@@ -1004,7 +994,7 @@ class P9SClient:
     ) -> bool:
         """Toggle per-K8pro screen alternating item (op=0xA1: 1=Power, 3=Temp, 4=Time)."""
         tid_up = tid.upper()
-        frame = build_cmd10_panel_show_item(self._next_seq(), tid_up, item, enabled)
+        frame = build_cmd10_panel_show_item(0, tid_up, item, enabled)
         # Only the matching 0xA1 echo updates the live display state.
         confirmed = await self._send_cmd10_with_ack(
             tid_up,
@@ -1027,7 +1017,7 @@ class P9SClient:
     ) -> bool:
         """Set global K8pro night/indicator display rule (op=0xA3: 0=off, 1=always, 2=night_off, 4=when_on)."""
         coord_id = await self._ensure_host_slot0_bound()
-        frame = build_cmd10_panel_night_mode(self._next_seq(), coord_id, mode)
+        frame = build_cmd10_panel_night_mode(0, coord_id, mode)
         self.state.panel_global.night_mode = mode
         self._notify()
         if not wait_ack:
@@ -1063,7 +1053,7 @@ class P9SClient:
     ) -> bool:
         """Set global K8pro backlight (0xA4) or indicator (0xA5) RGB color."""
         coord_id = await self._ensure_host_slot0_bound()
-        frame = build_cmd10_panel_color(self._next_seq(), coord_id, op, r, g, b, is_7bit=is_7bit)
+        frame = build_cmd10_panel_color(0, coord_id, op, r, g, b, is_7bit=is_7bit)
         if is_7bit:
             rgb7 = (max(0, min(127, int(r))), max(0, min(127, int(g))), max(0, min(127, int(b))))
         else:
@@ -1159,7 +1149,7 @@ class P9SClient:
             arg2 = int(route)
 
         frame = build_cmd10_panel_key_bind(
-            self._next_seq(), panel_up, target_type, arg1, arg2, key_num, gesture
+            0, panel_up, target_type, arg1, arg2, key_num, gesture
         )
         now_iso = datetime.now().isoformat(timespec="seconds")
         self.state.panel_key_bindings[(panel_up, int(key_num), int(gesture))] = PanelKeyBinding(
@@ -1196,7 +1186,7 @@ class P9SClient:
     ) -> bool:
         """Clear a K8pro physical button (1..10) + gesture binding from P9S flash 0x50000."""
         panel_up = panel_tid.upper()
-        frame = build_cmd10_panel_key_unbind(self._next_seq(), panel_up, key_num, gesture)
+        frame = build_cmd10_panel_key_unbind(0, panel_up, key_num, gesture)
         self.state.panel_key_bindings.pop((panel_up, int(key_num), int(gesture)), None)
         self._notify()
         return await self._send_cmd10_with_ack(
@@ -1249,7 +1239,7 @@ class P9SClient:
             arg2 = int(route)
 
         frame = build_cmd10_panel_key_learn_start(
-            self._next_seq(), wire_tid, target_type, arg1, arg2
+            0, wire_tid, target_type, arg1, arg2
         )
         self.state.panel_learning_active = True
         self.state.panel_learning_target = {
@@ -1272,7 +1262,7 @@ class P9SClient:
     ) -> bool:
         """Cancel active P9S button learning mode (target=host_tid slot-0, op=0x04)."""
         host_tid = await self._ensure_host_tid_bound()
-        frame = build_cmd10_panel_key_learn_cancel(self._next_seq(), host_tid)
+        frame = build_cmd10_panel_key_learn_cancel(0, host_tid)
         self.state.panel_learning_active = False
         self.state.panel_learning_target = None
         self._notify()
@@ -1296,7 +1286,7 @@ class P9SClient:
     ) -> bool:
         """Toggle an individual K8pro button LED indicator ON/OFF (fam=0x61 sub=0x03)."""
         panel_up = panel_tid.upper()
-        frame = build_cmd10_panel_key_led(self._next_seq(), panel_up, key_num, on)
+        frame = build_cmd10_panel_key_led(0, panel_up, key_num, on)
         self.state.panel_key_leds[(panel_up, int(key_num))] = bool(on)
         self._notify()
         return await self._send_cmd10_with_ack(
@@ -1323,7 +1313,7 @@ class P9SClient:
         panel_up = panel_tid.upper()
         target_up = target_tid.upper()
         frame = build_cmd10_panel_climate_bind(
-            self._next_seq(), panel_up, climate_type, target_up, route, bind=bind
+            0, panel_up, climate_type, target_up, route, bind=bind
         )
         now_iso = datetime.now().isoformat(timespec="seconds")
         if bind:
@@ -1367,7 +1357,7 @@ class P9SClient:
         if tid_up in self._session_bound:
             return
         self._session_bound.add(tid_up)
-        await self._send_raw(build_cmd0a_bind(tid_up, self._next_seq(), online=True))
+        await self._send_raw(build_cmd0a_bind(tid_up, 0, online=True))
 
     async def _handle_frame(self, frame: Frame5A) -> list[dict]:
         session = self._hb_session
@@ -1387,7 +1377,7 @@ class P9SClient:
             d = frame.data
             if frame.cmd == 0x90 and len(d) >= 13:
                 _LOGGER.debug(
-                    "P9S RX cmd=0x90 seq=0x%02X tid=%s sub=0x%02X fam=0x%02X body=%s",
+                    "P9S RX cmd=0x90 len_hi=0x%02X tid=%s sub=0x%02X fam=0x%02X body=%s",
                     frame.seq,
                     d[:8].hex().upper(),
                     d[11],
@@ -1397,7 +1387,7 @@ class P9SClient:
             elif frame.cmd == 0x07 and len(d) >= 11:
                 plen = d[10]
                 _LOGGER.debug(
-                    "P9S RX cmd=0x07 seq=0x%02X tid=%s sub=%d payload=%s",
+                    "P9S RX cmd=0x07 len_hi=0x%02X tid=%s sub=%d payload=%s",
                     frame.seq,
                     d[:8].hex().upper(),
                     d[9],
@@ -1405,7 +1395,7 @@ class P9SClient:
                 )
             elif frame.cmd == 0x09 and len(d) >= 18:
                 _LOGGER.debug(
-                    "P9S RX cmd=0x09 seq=0x%02X coord=%s tid=%s",
+                    "P9S RX cmd=0x09 len_hi=0x%02X coord=%s tid=%s",
                     frame.seq,
                     d[:8].hex().upper(),
                     d[10:18].hex().upper(),
@@ -1418,7 +1408,7 @@ class P9SClient:
                 )
             else:
                 _LOGGER.debug(
-                    "P9S RX cmd=0x%02X seq=0x%02X data=%s",
+                    "P9S RX cmd=0x%02X len_hi=0x%02X data=%s",
                     frame.cmd,
                     frame.seq,
                     d.hex().upper(),
@@ -1434,8 +1424,7 @@ class P9SClient:
                 session.last_beat = received
             short = self._heartbeat_mode in ("trial", "short")
             cmd06 = self._heartbeat_mode in ("cmd06_trial", "cmd06")
-            seq = self._next_seq()
-            ack = build_cmd06_heartbeat_ack(seq) if cmd06 else build_cmd16_heartbeat_ack(seq, short=short)
+            ack = build_ebrain_heartbeat_ack() if cmd06 else build_cmd16_heartbeat_ack(0, short=short)
             try:
                 await self._send_raw(ack)
             except OSError:
@@ -1457,9 +1446,10 @@ class P9SClient:
                         # Experimental: retain in memory only, never on disk.
                         self._set_heartbeat_mode("cmd06")
                 session.max_write_ms = max(session.max_write_ms, elapsed_ms)
-            _LOGGER.debug("P9S TX cmd=0x%02X seq=0x%02X host=%s bytes=%d write_ms=%.2f",
-                          ack[4], seq, self.host, len(ack), elapsed_ms)
+            _LOGGER.debug("P9S TX cmd=0x%02X len_hi=0x%02X host=%s bytes=%d write_ms=%.2f",
+                          ack[4], ack[2], self.host, len(ack), elapsed_ms)
 
+        px_revision = self.state.px_revision
         events = self.state.apply_frame(frame)
         # Downlink traffic can postpone the next heartbeat. Only an actual
         # reply from this session can extend the grace period, never a TX.
@@ -1535,7 +1525,7 @@ class P9SClient:
                     else:
                         del self._pending_cmd_acks[ack_key]
             self._emit_event(ev)
-        if events:
+        if events or self.state.px_revision != px_revision:
             self._notify()
         return events
 
@@ -1663,7 +1653,7 @@ class P9SClient:
             if discovery_opened and not self._stop_event.is_set():
                 try:
                     await self._send_raw(
-                        build_cmdfe_discovery(cid, enable=False, seq=self._next_seq())
+                        build_cmdfe_discovery(cid, enable=False, seq=0)
                     )
                     discovery_opened = False
                     session.closed_discovery = monotonic()
@@ -1688,7 +1678,7 @@ class P9SClient:
             prev_coord = self.state.coord_id
             self.state.coord_id = None
             for _ in range(3):
-                await self._send_raw(build_cmd02_challenge(self._next_seq()))
+                await self._send_raw(build_cmd02_challenge(0))
                 if await self._pump_for(reader, parser, 2.0, stop_on_cmd=0x03):
                     authed = True
                     break
@@ -1719,17 +1709,17 @@ class P9SClient:
             # so P9S dynamically discovers ALL live RS-485 sub-devices on every session!
             self._in_discovery_window = True
             await self._send_raw(
-                build_cmdfe_discovery(self.state.coord_id, enable=True, seq=self._next_seq())
+                build_cmdfe_discovery(self.state.coord_id, enable=True, seq=0)
             )
             discovery_opened = True
             await self._pump_for(reader, parser, 0.25)
 
-            await self._send_raw(build_cmd05_login_ok(self._next_seq()))
+            await self._send_raw(build_cmd05_login_ok(0))
             await self._pump_for(reader, parser, self.post_login_wait)
 
             # Idempotent reinforcement of *0x200001C6 = 1 right after CMD 0x05
             await self._send_raw(
-                build_cmdfe_discovery(self.state.coord_id, enable=True, seq=self._next_seq())
+                build_cmdfe_discovery(self.state.coord_id, enable=True, seq=0)
             )
 
             # Fast re-bind any terminals already seen in an earlier session (does not stop
@@ -1803,7 +1793,7 @@ class P9SClient:
                 try:
                     await self._send_raw(
                         build_cmdfe_discovery(
-                            self.state.coord_id, enable=False, seq=self._next_seq()
+                            self.state.coord_id, enable=False, seq=0
                         )
                     )
                 except Exception:  # noqa: BLE001

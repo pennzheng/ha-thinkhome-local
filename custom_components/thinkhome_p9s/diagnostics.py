@@ -65,6 +65,8 @@ def build_diagnostics_payload(runtime: Any, entry: ConfigEntry) -> dict[str, Any
                 "ac_routes": sorted(term.ac_routes),
                 "ac_routes_last_session": sorted(st.ac_session_routes.get(tid, ())),
                 "ac_last_da_report": st.ac_da_reports.get(tid),
+                "px_profile": st.px_profiles.get(tid),
+                "px_operating_mode": st.px_operating_modes.get(tid),
                 "floor_routes": sorted(term.floor_routes),
                 "fresh_air_routes": sorted(term.fresh_air_routes),
                 "music_routes": sorted(term.music_routes),

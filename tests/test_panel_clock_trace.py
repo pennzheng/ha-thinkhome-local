@@ -14,3 +14,7 @@ class TestPanelClockTrace(unittest.TestCase):
                 "K8pro 90 time request, payload=0000000000000000",
                 "P9S broadcast 2026-12-19 00:39:39 weekday=6",
             ])
+
+    def test_ebrain_sunday_broadcast(self):
+        raw = bytes.fromhex("00060000100807ea0c140000052a7cfa")
+        self.assertEqual(list(decode([raw])), ["P9S broadcast 2026-12-20 00:05:42 weekday=0"])

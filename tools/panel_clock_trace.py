@@ -38,6 +38,8 @@ def decode(chunks):
                 yield f"K8pro {frame[0]:02X} time request, payload={frame[6:14].hex()}"
                 continue
             y, m, d, weekday, hh, mm, ss = struct.unpack("<H6B", frame[6:14])
+            if not 1970 <= y <= 2099:
+                y = int.from_bytes(frame[6:8], "big")
             try:
                 stamp = datetime(y, m, d, hh, mm, ss)
             except ValueError:

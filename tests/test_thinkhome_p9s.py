@@ -1,4 +1,4 @@
-"""Automated unit & offline E2E test suite for ThinkHome P9S Local (v0.7.5).
+"""Automated unit & offline E2E test suite for ThinkHome P9S Local (v0.7.6b1).
 
 Runs with pure Python standard library (unittest) — no Home Assistant installation
 and no TCP port binding required (uses socket.socketpair for sandbox-friendly E2E).
@@ -475,6 +475,8 @@ class InMemoryMockP9S:
                 if not chunk:
                     break
                 for frame in parser.feed(chunk):
+                    if int.from_bytes(frame.raw[2:4], "big") != len(frame.raw) - 7:
+                        raise AssertionError("client sent a nonzero high length byte")
                     if frame.cmd == 0x02:
                         writer.write(build_5a(0, 0x03, bytes.fromhex(self.coord_id + "0275")))
                     elif frame.cmd == 0xFE and len(frame.data) >= 12:
@@ -539,7 +541,7 @@ class InMemoryMockP9S:
                                         )
                                     )
                     elif ((frame.cmd == 0x16 and frame.data in (b"", b"\xe9"))
-                          or (frame.cmd == 0x06 and frame.data == b"\xf9")):
+                          or frame.raw == bytes.fromhex("5AA5000106F95BB5")):
                         self.heartbeat_frames.append(frame.raw)
                         self.hb_acks_received += 1
                     elif frame.cmd == 0x10 and len(frame.data) == 22:
@@ -802,7 +804,7 @@ class TestPureLiveDynamicDiscoveryAndControl(unittest.IsolatedAsyncioTestCase):
         reader.feed_data(build_5a(0, 3, coord + b"\x02\x75") + beat)
         self.assertTrue(await client._pump_for(reader, StreamParser5A(), 1, stop_on_cmd=3))
         self.assertEqual(client.state.heartbeat_count, 1)
-        client._send_raw.assert_awaited_once_with(build_cmd16_heartbeat_ack(1))
+        client._send_raw.assert_awaited_once_with(build_cmd16_heartbeat_ack(0))
 
     async def test_auth_ignores_unverified_and_wrong_gateway_heartbeats(self):
         from unittest.mock import AsyncMock
@@ -936,7 +938,7 @@ class TestPureLiveDynamicDiscoveryAndControl(unittest.IsolatedAsyncioTestCase):
                         count += 1
                         await self._wait_until(lambda: self.mock.hb_acks_received >= count)
                         frame = self.mock.heartbeat_frames[-1]
-                        expected = (build_cmd06_heartbeat_ack(frame[2]) if n == 4 else
+                        expected = (bytes.fromhex("5AA5000106F95BB5") if n == 4 else
                                     build_cmd16_heartbeat_ack(frame[2], short=n == 3))
                         self.assertEqual(frame, expected)
                         if n == 4:
@@ -2061,7 +2063,7 @@ class TestV050UniversalFamiliesAndPlatforms(unittest.IsolatedAsyncioTestCase):
         for unsubscribe in cleanup:
             unsubscribe()
 
-    async def test_other_dimmer_keeps_existing_on_command_without_p4dc_sliders(self):
+    async def test_other_dimmer_uses_host_default_without_p4dc_sliders(self):
         from unittest.mock import AsyncMock
         from custom_components.thinkhome_p9s import DOMAIN, ThinkHomeRuntime, light, number
         from custom_components.thinkhome_p9s.const import HW_TYPE_DIMMER_4CH
@@ -2077,7 +2079,7 @@ class TestV050UniversalFamiliesAndPlatforms(unittest.IsolatedAsyncioTestCase):
             types.SimpleNamespace(entry_id="test", async_on_unload=lambda fn: None), sliders.extend)
         self.assertFalse(sliders)
         await light.ThinkHomeDimmerLight(runtime, tid, 1).async_turn_on()
-        client.async_set_dimmer_brightness.assert_awaited_once_with(tid, 1, 0xFF, wait_ack=False)
+        client.async_set_dimmer_brightness.assert_awaited_once_with(tid, 1, 20, wait_ack=False)
 
     async def test_legacy_auto_clock_option_cannot_reenable_clock_writes(self) -> None:
         from unittest.mock import AsyncMock
@@ -2209,8 +2211,19 @@ class TestV050UniversalFamiliesAndPlatforms(unittest.IsolatedAsyncioTestCase):
         await dim_ent.async_turn_on(brightness=128, color_temp_kelvin=3500)
         await rgb_ent.async_turn_on(rgb_color=(255, 100, 20), brightness=200)
         await fans[0].async_turn_on(percentage=75, preset_mode="heat_exchange")
-        await players[0].async_media_play()
+        for action, op, val in (
+            (players[0].async_media_play, 0x50, 1),
+            (players[0].async_media_pause, 0x50, 2),
+            (players[0].async_media_stop, 0x50, 0),
+            (players[0].async_media_previous_track, 0x51, 0),
+            (players[0].async_media_next_track, 0x51, 1),
+        ):
+            await action()
+            frame, = parser.feed(sent_frames[-1])
+            self.assertEqual(frame.data[13:], bytes([0x10, 0x18, 0, 0, 1, 0, 0, op, val]))
         await players[0].async_set_volume_level(0.45)
+        for raw in sent_frames:
+            self.assertEqual(int.from_bytes(raw[2:4], "big"), len(raw) - 7)
         await locks[0].async_unlock()
         self.assertIs(locks[0].is_locked, False)
         self.assertGreaterEqual(len(sent_frames), 8)
@@ -3119,6 +3132,9 @@ class TestDiagnosticsDebugLoggingAndCompat(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(terminal["ac_routes_last_session"], [6])
         self.assertEqual(terminal["ac_last_da_report"]["payload_hex"], "010300")
         self.assertTrue(terminal["ac_last_da_report"]["last_ts"])
+        self.assertEqual(terminal["px_profile"]["brand"], "大金")
+        self.assertEqual(terminal["px_profile"]["protocol"], "Xpro")
+        self.assertEqual(terminal["px_operating_mode"]["operate_type"], 1)
 
     async def test_diagnostics_export_redaction_and_debug_frame_logging(self) -> None:
         import logging
@@ -3178,6 +3194,209 @@ class TestDiagnosticsDebugLoggingAndCompat(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(z["tid"] == "162B****0001" and z["passes_entity_filter"] is False for z in diag["ac_zones"]))
         self.assertTrue(any(s["tid"] == "162B****0001" and s["family"] == "0x15" for s in diag["cmd90_samples"]))
         self.assertTrue(any(s["tid"] == "101B****001D" and s["subtype"] == 5 for s in diag["cmd07_samples"]))
+
+
+class TestEbrainHost(unittest.IsolatedAsyncioTestCase):
+    tid = "162BE400ABCD0011"
+    coord = "001AC10499998888"
+
+    def setUp(self):
+        from unittest.mock import AsyncMock
+        self.client = P9SClient("192.0.2.11")
+        self.state = self.client.state
+        self.state.coord_id = self.coord
+        self.state.connected = self.state.ready = True
+        self.client._writer = types.SimpleNamespace(is_closing=lambda: False)
+        self.client._session_bound.add(self.tid)
+        self.client._send_raw = AsyncMock()
+
+    def report(self, body):
+        frame, = StreamParser5A().feed(build_5a(0, 0x90, bytes.fromhex(self.tid + "FFFE01" + body)))
+        return self.state.apply_frame(frame)
+
+    async def test_exact_heartbeat_no_extra_data_or_second_reply(self):
+        self.client._set_heartbeat_mode("cmd06_trial")
+        for tid in ("001AC10400000000", self.coord):
+            frame, = StreamParser5A().feed(build_5a(0, 4, bytes.fromhex(tid)))
+            await self.client._handle_frame(frame)
+        self.client._send_raw.assert_awaited_once_with(bytes.fromhex("5AA5000106F95BB5"))
+        self.assertEqual(self.state.heartbeat_count, 1)
+
+    def test_px_catalog_roundtrip_and_unknown_keys(self):
+        from custom_components.thinkhome_p9s.px_catalog import PX_CATALOG
+        self.assertEqual(len(PX_CATALOG), 399)
+        for keys, (class_no, brand, protocol, models) in PX_CATALOG.items():
+            self.assertEqual(self.report("1F91000001DA" + bytes(keys).hex() + "00"), [])
+            sample = self.state.px_profiles[self.tid]
+            self.assertEqual((sample["product_class"], sample["brand"], sample["protocol"]),
+                             (class_no, brand, protocol))
+        self.report("1F91000001DA15050100")
+        profile = self.state.px_profiles[self.tid]
+        self.assertEqual((profile["brand"], profile["protocol"], profile["product_class"]),
+                         ("东芝", "Xpro", "9015"))
+        self.assertEqual(profile["catalog_models"], ["THK-162K"])
+        self.report("1F91000001DB00000002")
+        self.assertEqual(self.state.px_operating_modes[self.tid]["operate_type"], 2)
+        self.assertEqual(self.state.px_profiles[self.tid], profile)
+        self.report("1F91000001DA15FFFF07")
+        self.assertNotIn("brand", self.state.ac_da_reports[self.tid])
+        self.assertEqual(self.state.ac_da_reports[self.tid]["model_key"], 7)
+        self.assertFalse(self.state.ac_zones)
+        self.assertFalse(self.state.known_ac_routes)
+        self.client._send_raw.assert_not_awaited()
+
+    def test_ac_panel_state_and_two_byte_error_are_not_discovery(self):
+        self.report("811500000600009001")
+        self.report("811500000600ABE00C")
+        zone = self.state.ac_zones[(self.tid, 6)]
+        self.assertEqual(zone.panel_lock, 1)
+        self.assertEqual(zone.error_code, "AB0C")
+        self.assertFalse(self.state.known_ac_routes)
+        self.report("811500000600004018")
+        self.assertEqual(self.state.known_ac_routes, {(self.tid, 6)})
+        self.assertEqual(zone.target_temp_c, 24)
+
+    async def test_dimmer_off_echo_and_non_brightness_reports(self):
+        self.report("811200000400000032")
+        dm = self.state.dimmers[(self.tid, 4)]
+        for attr in ("00000101", "00001003", "00002001", "00009900"):
+            self.report("8112000004" + attr)
+            self.assertEqual(dm.brightness, 50)
+        self.assertEqual((dm.online, dm.mode, dm.overload), (True, 3, True))
+        for off in ("00", "FF"):
+            task = asyncio.create_task(self.client.async_set_dimmer_brightness(self.tid, 4, 0))
+            await asyncio.sleep(0)
+            tx = self.client._send_raw.call_args.args[0]
+            self.assertEqual(tx[-7:-3], bytes.fromhex("000000FF"))
+            data = bytes.fromhex(self.tid + "FFFE011112000004000000" + off)
+            frame, = StreamParser5A().feed(build_5a(0, 0x90, data))
+            await self.client._handle_frame(frame)
+            self.assertTrue(await task)
+            self.assertEqual((dm.on, dm.brightness, dm.last_nonzero_pct), (False, 0, 50))
+
+    def test_music_transport_and_tone_are_independent(self):
+        from custom_components.thinkhome_p9s import ThinkHomeRuntime
+        from custom_components.thinkhome_p9s.media_player import ThinkHomeMusicZone, MediaPlayerState
+        ent = ThinkHomeMusicZone(ThinkHomeRuntime(self.client, self.coord), self.tid, 1)
+        for op in ("1001", "5001", "3100", "5100", "3602", "5305", "3206", "3407"):
+            self.report("81180000010000" + op)
+        self.assertEqual(ent.state, MediaPlayerState.PLAYING)
+        attrs = ent.extra_state_attributes
+        self.assertEqual([attrs[k] for k in ("effect", "play_mode", "treble", "bass")], [2, 5, 6, 7])
+        for op, status in (("5002", MediaPlayerState.PAUSED), ("5000", MediaPlayerState.IDLE),
+                           ("1000", MediaPlayerState.OFF)):
+            self.report("81180000010000" + op)
+            self.assertEqual(ent.state, status)
+
+    def test_music_title_charset_and_truncated_reports(self):
+        for marker, codec, song in ((1, "utf-8", "小夜曲"), (2, "gb2312", "月光")):
+            raw = song.encode(codec)
+            self.report("811800000100" + bytes([marker, 0x56, len(raw)]).hex() + raw.hex())
+            self.assertEqual(self.state.music_zones[(self.tid, 1)].track_title, song)
+        self.report("8118000001000156054142")
+        self.report("8118000001000135024142")
+        self.assertEqual(self.state.music_zones[(self.tid, 1)].track_title, "月光")
+        self.assertFalse(self.report("811800000000005001"))
+        self.assertNotIn((self.tid, 0), self.state.music_zones)
+
+    async def test_fan_profile_applies_to_live_entity_and_is_reversible(self):
+        from unittest.mock import AsyncMock
+        from homeassistant.exceptions import HomeAssistantError
+        from custom_components.thinkhome_p9s import ThinkHomeRuntime
+        from custom_components.thinkhome_p9s.climate import ThinkHomeACZone
+        from custom_components.thinkhome_p9s.const import PX_FAN_MAPS
+
+        ent = ThinkHomeACZone(ThinkHomeRuntime(self.client, self.coord), self.tid, 2)
+        self.report("811500000200003001")
+        self.assertEqual(ent.fan_mode, "low")
+        changes = []
+        self.client.add_listener(lambda: changes.append(ent.fan_mode))
+        raw = build_5a(0, 0x90, bytes.fromhex(self.tid + "FFFE011F91000001DA15050100"))
+        for _ in range(2):
+            await self.client._handle_frame(StreamParser5A().feed(raw)[0])
+        self.assertEqual(changes, ["high"])
+        self.assertEqual(ent.fan_modes, ["auto", "high", "medium", "low", "very_low"])
+        self.client.async_set_ac_fan = AsyncMock()
+        await ent.async_set_fan_mode("very_low")
+        self.client.async_set_ac_fan.assert_awaited_once_with(self.tid, 2, 5)
+        with self.assertRaises(HomeAssistantError):
+            await ent.async_set_fan_mode("medium_high")
+        for mapping in PX_FAN_MAPS.values():
+            self.assertEqual(len(mapping), len(set(mapping.values())))
+        self.report("1F91000001DA15FFFF00")
+        self.assertEqual(ent.fan_mode, "low")
+        self.client._send_raw.assert_not_awaited()
+
+    async def test_projector_and_amplifier_source_and_action_limits(self):
+        from homeassistant.exceptions import HomeAssistantError
+        from custom_components.thinkhome_p9s import ThinkHomeRuntime
+        from custom_components.thinkhome_p9s.media_player import ThinkHomeMusicZone
+        from custom_components.thinkhome_p9s.px_catalog import PX_CATALOG
+
+        ent = ThinkHomeMusicZone(ThinkHomeRuntime(self.client, self.coord), self.tid, 1)
+
+        def configure(class_no):
+            keys = next(k for k, v in PX_CATALOG.items() if v[0] == class_no)
+            self.report("1F91000001DA" + bytes(keys).hex() + "00")
+
+        configure("9179")
+        self.assertEqual(ent.source_list, ["HDMI1", "HDMI2", "HDMI3", "HDMI4"])
+        with self.assertRaises(HomeAssistantError):
+            await ent.async_set_volume_level(0.75)
+        with self.assertRaises(HomeAssistantError):
+            await ent.async_select_source("HDMI5")
+        self.client._send_raw.assert_not_awaited()
+        configure("9169")
+        await ent.async_select_source("HDMI6")
+        raw = self.client._send_raw.call_args.args[0]
+        self.assertEqual(raw[-5:-3], bytes([0x20, 31]))
+        self.report("81180000010000201F")
+        self.assertEqual(ent.source, "HDMI6")
+        configure("9159")
+        self.assertFalse(ent.source_list)
+        with self.assertRaises(HomeAssistantError):
+            await ent.async_select_source("HDMI1")
+        configure("9189")
+        with self.assertRaises(HomeAssistantError):
+            await ent.async_turn_off()
+        self.client._send_raw.assert_awaited_once()
+
+    def test_long_title_across_every_tcp_boundary(self):
+        data = bytes.fromhex(self.tid + "FFFE0181180000010001562C") + b"A" * 44
+        raw = build_5a(0, 0x90, data)
+        for cut in range(len(raw) + 1):
+            parser = StreamParser5A()
+            frame, = parser.feed(raw[:cut]) + parser.feed(raw[cut:])
+            self.state.apply_frame(frame)
+            self.assertEqual(self.state.music_zones[(self.tid, 1)].track_title, "A" * 44)
+
+    async def test_manual_clock_host_sunday_and_legacy_sample(self):
+        from datetime import datetime
+        local = datetime(2026, 12, 20, 0, 5, 42)
+        self.client._local_now = lambda: local
+
+        async def sample(raw):
+            msg = build_5a(0, 7, bytes.fromhex(self.coord + "000308" + raw))
+            frame, = StreamParser5A().feed(msg)
+            await self.client._handle_frame(frame)
+
+        await sample("0000000000000000")
+        self.client._send_raw.assert_not_awaited()
+        await self.client.async_sync_time()
+        frame = self.client._send_raw.call_args.args[0]
+        self.assertEqual(frame[2:5], bytes.fromhex("001408"))
+        self.assertEqual(frame[16:24], bytes.fromhex("07EA0C140000052A"))
+        await sample("07EA0C1400000529")
+        self.assertEqual(self.state.gateway_offset_seconds, -1)
+        self.assertEqual(self.state.clock_diagnostics()["gateway_year_order"], "big")
+        await sample("EA070C140700052A")
+        await sample("07EAFF0000000000")
+        self.assertEqual(self.state.gateway_year_order, "little")
+        self.assertIsNone(self.state.gateway_offset_seconds)
+        self.client._send_raw.assert_awaited_once()
+        await self.client.async_sync_time()
+        self.assertEqual(self.client._send_raw.call_args.args[0][16:24], bytes.fromhex("EA070C140700052A"))
+        self.assertEqual(self.state.clock_diagnostics()["clock_sent_year_order"], "little")
 
 
 if __name__ == "__main__":

@@ -251,6 +251,9 @@ class ThinkHomeDimmerLight(ThinkHomeEntity, LightEntity):
             "terminal_id": self._tid,
             "channel": self._channel,
             "brightness_pct": dm.brightness if dm else None,
+            "online_flag": dm.online if dm else None,
+            "overload": dm.overload if dm else None,
+            "raw_mode": dm.mode if dm else None,
             "cct_kelvin": dm.cct_kelvin if dm else None,
             "write_allowed": self._runtime.write_allowed,
         }
@@ -267,16 +270,14 @@ class ThinkHomeDimmerLight(ThinkHomeEntity, LightEntity):
                 raise HomeAssistantError("P4DC 只支持亮度调节，无法设置色温")
             if bri_255 is not None:
                 pct = max(1, min(100, int(round(float(bri_255) * 100 / 255))))
-                if is_p4dc and bri_255 == 0:
+                if bri_255 == 0:
                     pct = 0
                 await self._client.async_set_dimmer_brightness(self._tid, self._channel, pct, wait_ack=False)
             elif cct is None:
-                # A 0xFF echo gives no actual brightness. For P4DC use the
-                # same absolute percentage as the slider on this channel.
-                level = 0xFF
-                if is_p4dc:
-                    dm = self._dimmer()
-                    level = dm.last_nonzero_pct if dm and dm.last_nonzero_pct else 100
+                # FF is the host's explicit off command. Restore an actual
+                # percentage, retaining P4DC's existing first-use default.
+                dm = self._dimmer()
+                level = dm.last_nonzero_pct if dm and dm.last_nonzero_pct else (100 if is_p4dc else 20)
                 await self._client.async_set_dimmer_brightness(self._tid, self._channel, level, wait_ack=False)
             if cct is not None:
                 await self._client.async_set_dimmer_cct(self._tid, self._channel, int(cct), wait_ack=False)

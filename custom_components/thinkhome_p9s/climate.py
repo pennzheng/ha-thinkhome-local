@@ -30,7 +30,7 @@ from .const import (
     AC_MODE_MAP,
     AC_SWING_MAP,
     DEFAULT_FLOOR_ROUTES,
-    FAN_TO_AC_SPEED,
+    PX_FAN_MAPS,
     HVAC_TO_AC_MODE,
     HW_TYPE_P9X_DN,
     SWING_TO_AC_WIND,
@@ -182,7 +182,6 @@ class ThinkHomeACZone(_ThinkHomeClimateBase):
         HVACMode.DRY,
         HVACMode.AUTO,
     ]
-    _attr_fan_modes = list(AC_FAN_MAP.values())
     _attr_swing_modes = list(AC_SWING_MAP.values())
     _attr_supported_features = (
         ClimateEntityFeature.TARGET_TEMPERATURE
@@ -231,8 +230,20 @@ class ThinkHomeACZone(_ThinkHomeClimateBase):
             zone.power_on = last.state != HVACMode.OFF.value
             if zone.mode is None and last.state in HVAC_TO_AC_MODE:
                 zone.mode = HVAC_TO_AC_MODE[last.state]
-        if zone.fan_speed is None and attrs.get("fan_mode") in FAN_TO_AC_SPEED:
-            zone.fan_speed = FAN_TO_AC_SPEED[attrs["fan_mode"]]
+        if zone.fan_speed is None:
+            raw = attrs.get("raw_fan_speed")
+            zone.fan_speed = raw if isinstance(raw, int) else self._fan_value(attrs.get("fan_mode"))
+
+    def _fan_map(self) -> dict[int, str]:
+        profile = self._client.state.px_profiles.get(self._tid, {})
+        return PX_FAN_MAPS.get(profile.get("product_class"), AC_FAN_MAP)
+
+    def _fan_value(self, name: str | None) -> int | None:
+        return next((v for v, label in self._fan_map().items() if label == name), None)
+
+    @property
+    def fan_modes(self) -> list[str]:
+        return list(self._fan_map().values())
 
     def _ensure_write_allowed(self) -> None:
         if not self._runtime.write_allowed:
@@ -261,7 +272,7 @@ class ThinkHomeACZone(_ThinkHomeClimateBase):
         z = self._zone()
         if z is None or z.fan_speed is None:
             return None
-        return AC_FAN_MAP.get(z.fan_speed, str(z.fan_speed))
+        return self._fan_map().get(z.fan_speed, str(z.fan_speed))
 
     @property
     def swing_mode(self) -> str | None:
@@ -280,7 +291,10 @@ class ThinkHomeACZone(_ThinkHomeClimateBase):
             "online_flag": z.online if z else None,
             "raw_mode": z.mode if z else None,
             "raw_fan_speed": z.fan_speed if z else None,
+            "px_class": self._client.state.px_profiles.get(self._tid, {}).get("product_class"),
             "raw_wind_dir": z.wind_dir if z else None,
+            "panel_lock": z.panel_lock if z else None,
+            "raw_error_code": z.error_code if z else None,
         }
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
@@ -328,7 +342,7 @@ class ThinkHomeACZone(_ThinkHomeClimateBase):
 
     async def async_set_fan_mode(self, fan_mode: str) -> None:
         self._ensure_write_allowed()
-        fan_val = FAN_TO_AC_SPEED.get(fan_mode)
+        fan_val = self._fan_value(fan_mode)
         if fan_val is None:
             raise HomeAssistantError(f"不支持的风速模式：{fan_mode}")
         try:

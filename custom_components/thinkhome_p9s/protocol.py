@@ -12,6 +12,7 @@ from datetime import datetime
 import socket
 from typing import Any
 
+from .px_catalog import PX_CATALOG
 from .const import (
     CURTAIN_VAL_CLOSE,
     CURTAIN_VAL_OPEN,
@@ -88,6 +89,8 @@ AC_OP_FAN = 0x30
 AC_OP_TARGET_TEMP = 0x40
 AC_OP_WIND_DIR = 0x50
 AC_OP_ROOM_TEMP = 0x60
+AC_OP_PANEL_LOCK = 0x90
+AC_OP_ERROR = 0xE0
 
 # Family 0x16 (P9X-DN floor heating) CMD 0x10 wire ops (firmware adds -0x70 -> 0x94..0xA0)
 FLOOR_OP_POWER = 0x04  # wire inverted: 0=ON, 1=OFF
@@ -117,10 +120,15 @@ FA_OP_PANEL_LOCK = 0x90
 MUS_OP_POWER = 0x10
 MUS_OP_SOURCE = 0x20
 MUS_OP_VOLUME = 0x30
-MUS_OP_TRANSPORT = 0x31  # 1=play, 2=pause, 3=stop, 4=prev, 5=next
-MUS_OP_PLAY_MODE = 0x36
+MUS_OP_REMOTE = 0x31  # 9159 navigation, 9169 relative volume
+MUS_OP_TREBLE = 0x32
+MUS_OP_BASS = 0x34
+MUS_OP_EFFECT = 0x36
 MUS_OP_MUTE = 0x38
 MUS_OP_PLAY_STATE = 0x50
+MUS_OP_TRACK = 0x51
+MUS_OP_PLAY_MODE = 0x53
+MUS_OP_TITLE = 0x56
 
 # Family 0x19 (RGBW color light, FUN_080258d4) CMD 0x10 wire ops (DATA[18])
 RGBW_OP_RGB = 0x00         # 3B RGB at DATA[19..21]
@@ -154,7 +162,11 @@ def checksum_5a(cmd: int, data: bytes = b"") -> int:
 
 
 def build_5a(seq: int, cmd: int, data: bytes = b"") -> bytes:
-    """Build a complete 5A-A5 frame."""
+    """Encode a short 5A frame. Live calls pass 0 for the high length byte.
+
+    Keep the historical seq argument for replay of captures and test fixtures.
+    Ebrain-Host reads bytes 2..3 as a big-endian unsigned body length.
+    """
     data = bytes(data)
     length = 1 + len(data)
     if length > 0xFF:
@@ -176,7 +188,7 @@ def _parse_tid(tid_hex: str) -> bytes:
 
 
 def build_cmd02_challenge(
-    seq: int = 1,
+    seq: int = 0,
     challenge: bytes = b"\x01\x02\x03\x04\x05\x06",
 ) -> bytes:
     """CMD 0x02: 6-byte auth challenge (LEN=7)."""
@@ -185,12 +197,12 @@ def build_cmd02_challenge(
     return build_5a(seq, 0x02, challenge)
 
 
-def build_cmd05_login_ok(seq: int = 2) -> bytes:
+def build_cmd05_login_ok(seq: int = 0) -> bytes:
     """CMD 0x05: Login ACK (DATA=0x01). Zeroes RAM present flags & starts ~30s RS-485 F0 sweep."""
     return build_5a(seq, 0x05, b"\x01")
 
 
-def build_cmd0a_bind(tid_hex: str, seq: int = 3, *, online: bool = True) -> bytes:
+def build_cmd0a_bind(tid_hex: str, seq: int = 0, *, online: bool = True) -> bytes:
     """CMD 0x0A: Bind/activate terminal in RAM table 0x200076AD (present=1)."""
     tid = _parse_tid(tid_hex)
     return build_5a(seq, 0x0A, tid + b"\x00\x00" + (b"\x01" if online else b"\x00"))
@@ -199,6 +211,11 @@ def build_cmd0a_bind(tid_hex: str, seq: int = 3, *, online: bool = True) -> byte
 def build_cmd06_heartbeat_ack(seq: int) -> bytes:
     """Alternate ACK on 1.29.1. F9 is the data byte, followed by checksum 00."""
     return build_5a(seq, 0x06, b"\xf9")
+
+
+def build_ebrain_heartbeat_ack() -> bytes:
+    """HeartBeatCommand replies with a one-byte body. F9 is the checksum."""
+    return build_5a(0, 0x06)
 
 
 def build_cmd16_heartbeat_ack(seq: int, *, short: bool = False) -> bytes:
@@ -214,7 +231,7 @@ def build_cmdfe_discovery(
     coord_id_hex: str,
     *,
     enable: bool = True,
-    seq: int = 4,
+    seq: int = 0,
 ) -> bytes:
     """CMD 0xFE with host coord_id: toggles RAM *0x200001C6 (0x11=open, 0x10=close)."""
     cid = _parse_tid(coord_id_hex)
@@ -226,37 +243,48 @@ def build_cmd08_time_sync(
     seq: int,
     coord_id_hex: str,
     dt: datetime | None = None,
+    *,
+    year_order: str = "little",
 ) -> bytes:
     """CMD 0x08 sub 3: Sync wall clock to P9S gateway & broadcast on RS-485 (K8pro clock).
 
     Firmware verified (frame_5a_parser 0x08013962..0x08013a36 & FUN_08011dec):
-      DATA = coord_id[8] + 00 03 08 + year_lo year_hi month day weekday(1..7) hour min sec
+      DATA = coord_id[8] + 00 03 08 + year[2] month day weekday hour min sec
+      Legacy replay uses LE year, Sunday 7. AttributeAct uses BE year, Sunday 0.
       LEN  = 0x14 (19B DATA, 27B total). Safe in active sessions (unlike sub=2).
     """
     cid = _parse_tid(coord_id_hex)
     now = dt if dt is not None else datetime.now()
     if not (1970 <= now.year <= 2099):
         raise ValueError(f"P9S year must be 1970..2099, got {now.year}")
-    payload = bytes(
-        (
-            now.year & 0xFF,
-            (now.year >> 8) & 0xFF,
-            now.month,
-            now.day,
-            now.isoweekday(),
-            now.hour,
-            now.minute,
-            now.second,
-        )
+    weekday = now.isoweekday() % 7 if year_order == "big" else now.isoweekday()
+    payload = now.year.to_bytes(2, year_order) + bytes(
+        (now.month, now.day, weekday, now.hour, now.minute, now.second)
     )
     return build_5a(seq, 0x08, cid + b"\x00\x03\x08" + payload)
+
+
+def clock_year_order(payload: bytes) -> str | None:
+    """Choose only from plausible wall dates. Zero-initialized RTCs tell us nothing."""
+    if len(payload) != 8:
+        return None
+    for order in ("big", "little"):
+        year = int.from_bytes(payload[:2], order)
+        if not 1970 <= year <= 2099:
+            continue
+        try:
+            datetime(year, payload[2], payload[3], *payload[5:8])
+        except ValueError:
+            continue
+        return order
+    return None
 
 
 def decode_p9s_datetime(payload: bytes) -> dict[str, int] | None:
     """Decode P9S 8-byte datetime payload from CMD 0x07 sub 3."""
     if len(payload) < 8:
         return None
-    year = payload[0] | (payload[1] << 8)
+    year = int.from_bytes(payload[:2], clock_year_order(payload[:8]) or "big")
     return {
         "year": year,
         "month": payload[2],
@@ -820,17 +848,37 @@ def build_cmd10_query(
 
 
 def decode_music_track_title(attr: bytes) -> str | None:
-    """Decode variable-length 0x18 song title frame (frame_5a_builder_dispatch L14494)."""
-    if len(attr) < 5 or attr[1] == 0x00 or attr[2] == 0x35:
+    """AudioMusicFbk title (56) or legacy P9S title (40). Length counts bytes."""
+    if len(attr) < 5 or attr[2] not in (0x40, MUS_OP_TITLE):
         return None
-    tlen = min(attr[3], len(attr) - 4)
-    if tlen <= 0:
+    size = attr[3]
+    if not size or len(attr) < 4 + size:
         return None
-    raw = attr[4 : 4 + tlen].rstrip(b"\x00")
+    raw = attr[4 : 4 + size].rstrip(b"\x00")
+    if attr[1] == 2:
+        return raw.decode("gb2312", errors="replace")
     try:
         return raw.decode("utf-8")
     except UnicodeDecodeError:
         return raw.decode("gb18030", errors="replace")
+
+
+def decode_px_profile(attr: bytes) -> dict[str, Any]:
+    """Resolve a DA configuration report without inferring a physical device."""
+    _, resource, brand, protocol, model = attr
+    result: dict[str, Any] = {
+        "payload_hex": attr[2:].hex().upper(),
+        "resource_key": resource,
+        "brand_key": brand,
+        "protocol_key": protocol,
+        "model_key": model,
+    }
+    record = PX_CATALOG.get((resource, brand, protocol))
+    if record:
+        class_no, brand_name, protocol_name, models = record
+        result.update(product_class=class_no, brand=brand_name, protocol=protocol_name,
+                      catalog_models=models.split(",") if models else [])
+    return result
 
 
 def parse_udp1011_beacon(payload: bytes) -> dict[str, str] | None:
@@ -884,7 +932,10 @@ class StreamParser5A:
             if len(self._buf) < 7:
                 break
             length = self._buf[3]
-            if length == 0 or length >= 0x37:
+            # A 0x18 title can carry 44 bytes in addition to the 21-byte
+            # report header. Keep the original limit for other commands.
+            max_body = 21 + 44 if self._buf[4] == 0x90 else 0x36
+            if length == 0 or length > max_body:
                 del self._buf[:1]
                 continue
             total = length + 7
@@ -932,6 +983,8 @@ class EnvSensorState:
 
 @dataclass
 class DimmerState:
+    online: bool | None = None
+    overload: bool | None = None
     on: bool | None = None
     brightness: int | None = None  # 0..100
     cct_kelvin: int | None = None  # 2700..6500
@@ -966,6 +1019,7 @@ class ClimateZoneState:
     wind_dir: int | None = None
     target_temp_c: float | None = None
     room_temp_c: float | None = None
+    error_code: str | None = None
     valve_on: bool | None = None
     panel_lock: int | None = None
 
@@ -990,7 +1044,10 @@ class FreshAirState:
 @dataclass
 class MusicZoneState:
     power_on: bool | None = None
-    playing: bool | None = None
+    playback_state: int | None = None
+    treble: int | None = None
+    bass: int | None = None
+    effect: int | None = None
     muted: bool | None = None
     volume: int | None = None  # 0..100
     source: int | None = None
@@ -1143,6 +1200,8 @@ class P9SStateStore:
     gateway_time: dict[str, int] | None = None
     last_time_sync_iso: str | None = None
     time_sync_count: int = 0
+    gateway_year_order: str | None = None
+    clock_sent_year_order: str | None = None
     clock_sent_at: str | None = None
     clock_source: str | None = None
     gateway_report_at: str | None = None
@@ -1166,6 +1225,9 @@ class P9SStateStore:
     last_panel_button_event: dict[str, Any] | None = None
     ac_zones: dict[tuple[str, int], ClimateZoneState] = field(default_factory=dict)
     # Keep passive controller reports separate from zone state and command ACKs.
+    px_profiles: dict[str, dict[str, Any]] = field(default_factory=dict)
+    px_revision: int = 0
+    px_operating_modes: dict[str, dict[str, Any]] = field(default_factory=dict)
     ac_da_reports: dict[str, dict[str, Any]] = field(default_factory=dict)
     ac_session_routes: dict[str, set[int]] = field(default_factory=dict)
     known_ac_routes: set[tuple[str, int]] = field(default_factory=set)
@@ -1259,6 +1321,8 @@ class P9SStateStore:
 
     def clock_diagnostics(self) -> dict[str, Any]:
         return {
+            "gateway_year_order": self.gateway_year_order,
+            "clock_sent_year_order": self.clock_sent_year_order,
             "clock_sent_at": self.clock_sent_at,
             "clock_source": self.clock_source,
             "gateway_report_at": self.gateway_report_at,
@@ -1326,6 +1390,7 @@ class P9SStateStore:
                 subtype == 3 and d[8] == 0 and plen == 8 and len(d) == 19
                 and (self.coord_id is None or self.coord_id == tid)
             ):
+                self.gateway_year_order = clock_year_order(payload) or self.gateway_year_order
                 dt_info = decode_p9s_datetime(payload)
                 self.gateway_time = dt_info
                 events.append({"type": "time_request", "tid": tid, "time": dt_info})
@@ -1509,17 +1574,21 @@ class P9SStateStore:
         route = body[2]
         attr = body[3:]
 
-        # P9S 1.29.1 translates the AC controller's F4 item to 1F/91/DA/15.
-        # The fixed 01 is not a zone. No verified brand or protocol lookup yet.
-        if (
-            sub_cmd == 0x1F and family == FAM_F1F2 and route == 1
-            and len(attr) == 5 and attr[:2] == bytes((0xDA, FAM_AC))
-        ):
-            self.ac_da_reports[tid] = {
-                "payload_hex": attr[2:].hex().upper(),
-                "last_ts": now_iso,
-            }
-            return events
+        # SystemBaseSetFbk: route 1 here is a terminal-wide setting, not an
+        # indoor unit. A DB report is an independent operating-mode sample.
+        if sub_cmd == 0x1F and family == FAM_F1F2 and route == 1 and len(attr) == 5:
+            if attr[0] == 0xDA:
+                profile = decode_px_profile(attr)
+                profile["last_ts"] = now_iso
+                if self.px_profiles.get(tid, {}).get("product_class") != profile.get("product_class"):
+                    self.px_revision += 1
+                self.px_profiles[tid] = profile
+                if attr[1] == FAM_AC:
+                    self.ac_da_reports[tid] = profile
+                return events
+            if attr[:4] == b"\xDB\x00\x00\x00":
+                self.px_operating_modes[tid] = {"operate_type": attr[4], "last_ts": now_iso}
+                return events
 
         # 1. Switch / relay status: family 0x11
         if sub_cmd in _STATE_SUBCMDS and family == FAM_SWITCH and len(attr) >= 4:
@@ -1548,24 +1617,30 @@ class P9SStateStore:
                 term.dimmer_channels.append(route)
             op = attr[2]
             val = attr[3]
-            if op in (DIM_OP_BRIGHTNESS, 0x01, 0x10, DIM_OP_AUX_BRI):
+            if op == 0x01:
+                dm.online = val != 0
+            elif op == 0x20:
+                dm.overload = val != 0
+            elif op in (DIM_OP_BRIGHTNESS, DIM_OP_AUX_BRI):
+                # AdjustRelayAct.Close uses FF for brightness. Older reports
+                # may also carry zero. Normalize both for the UI and ACKs.
+                if op == DIM_OP_BRIGHTNESS and val == 0xFF:
+                    val = 0
                 if val == 0xFF:
                     dm.on = True
-                    if not dm.brightness:
-                        dm.brightness = 100
+                    dm.brightness = dm.brightness or 100
                 else:
-                    lv = min(100, val)
-                    dm.brightness = lv
-                    dm.on = lv > 0
+                    dm.brightness = min(100, val)
+                    dm.on = val > 0
                     if 1 <= val <= 100:
                         dm.last_nonzero_pct = val
-            elif op in (DIM_OP_CCT, DIM_OP_AUX_CCT, 0xA0) and len(attr) >= 5:
+            elif op in (DIM_OP_CCT, DIM_OP_AUX_CCT) and len(attr) >= 5:
                 val = (attr[3] << 8) | attr[4]
                 dm.cct_kelvin = val
-            elif op == DIM_OP_MODE:
+            elif op in (DIM_OP_MODE, 0x10):
                 dm.mode = val
             else:
-                dm.on = val != 0
+                return events
             events.append({"type": "dimmer", "tid": tid, "route": route, "op": op, "val": val, "is_new": is_new})
             return events
 
@@ -1688,6 +1763,10 @@ class P9SStateStore:
                 zone.wind_dir = val
             elif op == AC_OP_ROOM_TEMP:
                 zone.room_temp_c = float(val)
+            elif op == AC_OP_PANEL_LOCK:
+                zone.panel_lock = val
+            elif op == AC_OP_ERROR:
+                zone.error_code = f"{attr[1]:02X}{val:02X}"
             else:
                 return events
             events.append({
@@ -1765,16 +1844,19 @@ class P9SStateStore:
 
         # 8. Background music: family 0x18 (scalar + variable-length track title L14494)
         if sub_cmd in _STATE_SUBCMDS and family == FAM_MUSIC and len(attr) >= 4:
+            if not 1 <= route <= 64:
+                return events
+            title = decode_music_track_title(attr)
+            if attr[2] in (0x40, MUS_OP_TITLE) and title is None:
+                return events
             is_new = (tid, route) not in self.music_zones
             mu = self.music_zones.setdefault((tid, route), MusicZoneState())
             if route not in term.music_routes:
                 term.music_routes.append(route)
-            title = decode_music_track_title(attr)
+            op, val = attr[2], attr[3]
             if title is not None:
                 mu.track_title = title
-                op, val = attr[2], len(title)
             else:
-                op, val = attr[2], attr[3]
                 if op == MUS_OP_POWER:
                     mu.power_on = val != 0
                 elif op == MUS_OP_SOURCE:
@@ -1785,8 +1867,14 @@ class P9SStateStore:
                     mu.play_mode = val
                 elif op == MUS_OP_MUTE:
                     mu.muted = val != 0
-                elif op in (MUS_OP_PLAY_STATE, MUS_OP_TRANSPORT):
-                    mu.playing = val == 1
+                elif op == MUS_OP_TREBLE:
+                    mu.treble = val
+                elif op == MUS_OP_BASS:
+                    mu.bass = val
+                elif op == MUS_OP_EFFECT:
+                    mu.effect = val
+                elif op == MUS_OP_PLAY_STATE and val in (0, 1, 2):
+                    mu.playback_state = val
             events.append({"type": "music", "tid": tid, "route": route, "op": op, "val": val, "is_new": is_new})
             return events
 

@@ -7,7 +7,7 @@
 <p align="center">
   <a href="https://hacs.xyz/"><img src="https://img.shields.io/badge/HACS-Custom-41BDF5.svg" alt="HACS Custom" /></a>
   <a href="https://www.home-assistant.io/blog/2016/02/12/classifying-the-internet-of-things/#local-push"><img src="https://img.shields.io/badge/IoT%20Class-Local%20Push-green.svg" alt="IoT Class: Local Push" /></a>
-  <a href="custom_components/thinkhome_p9s/manifest.json"><img src="https://img.shields.io/badge/version-0.7.5-blue.svg" alt="Version 0.7.5" /></a>
+  <a href="custom_components/thinkhome_p9s/manifest.json"><img src="https://img.shields.io/badge/version-0.7.6--beta.1-blue.svg" alt="Version 0.7.6b1" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT" /></a>
 </p>
 
@@ -118,7 +118,7 @@
 | **中央空调 / VRF** | P9X-KT | 开关机、制冷/制热/除湿/送风/自动、风速、摆风风向、调温（自动过滤空槽位） |
 | **中央地暖** | P9X-DN | 开关机（自动兼容线缆反相）、`0.5°C` 步进调温、室温与水阀状态回显 |
 | **中央新风 / 全热交换** | P9X-XF | 开关、4 档风速、6 种模式（自动/换气/全热/旁通/睡眠/除湿）及内置 PM2.5 / CO₂ |
-| **多区背景音乐** | P9X-YY | 开关、播放/暂停/停止/上下曲、音量、静音、音源切换与曲目显示 |
+| **多区影音** | P9X-YY / 0x18 | 依据已识别的设备类别提供播放、音量、信号源等控制，通用音乐分区保留曲目显示与切歌 |
 | **电动窗帘 / 百叶帘** | P9X-CL | 开、关、暂停、`0–100%` 开合度控制及百叶角度调节 |
 | **安防传感器** | SECURITY | 触发报警、电量检测及布撤防控制 |
 | **智能门锁** | F1 门锁 | 门锁开关状态与控制 |
@@ -169,6 +169,13 @@
 
 ---
 
+## 0.7.6b1 预发布版说明
+
+- **空调风速**　收到 DA 配置回报后，诊断中的 `px_profile` 显示类别、品牌、协议和候选型号。识别出东芝 9015 时，高、中、低、超低对应 1、2、3、5，自动为 0。27 种有明确档位名称的空调类别采用各自的映射。未识别到类别时沿用通用档位。已有自动化应先核对档位名。
+- **分区发现**　`px_operating_mode` 单独保留 DB 回报。品牌和模式回报不会创建空调分区，插件不会改写品牌或触发设备重新配对。空调属性中的 `panel_lock` 和 `raw_error_code` 保留原始状态。
+- **影音**　播放器、功放和投影仪在识别出类别后只显示对应的控制项。功放支持 HDMI1–6 与 A–D，投影仪支持 HDMI1–4。识别到时序器时禁用普通播放和电源控制。仍需真实设备验证。
+- **校时**　延续手动校时。诊断的 `gateway_year_order` 为从有效时间样本识别的年份字节序，`clock_sent_year_order` 为最近发送的格式。无有效样本时按边缘主机格式发送，星期日为 0。旧格式仍支持星期日为 7。
+
 ## 调光灯与空调排查
 
 - **P4DC 调光**。在 P4DC 设备页的「控制」下拖动「亮度 CH1–CH4」滑块。0% 关灯，1–100% 设置对应通道的亮度。原有「调光灯 CH1–CH4」仍可用，直接开灯时恢复该路本次加载以来最后一次上报的非零亮度。没有记录时使用 100%。如仍无法点亮，请记录通道、操作时间、滑块数值和灯具实际反应。
@@ -178,7 +185,7 @@
   - 诊断文件里，`terminals` 下的 `ac_routes` 是本次加载插件以来见过的空调路号，`ac_routes_last_session` 只统计最近一次连接收到有效主动上报的路号，排除控制回执和全零空槽。刚重连时列表可能还不完整。`ac_last_da_report` 保留最近收到的空调控制器 DA 报文参数和时间，空值只表示没收到这类报文。
 - **控制前检查连接**。连续 27 秒没有收到网关心跳或已绑定终端的有效状态时，控制前先重连并核对网关身份。最多等待 12 秒，超时取消本次请求。已经发出的指令即使没有回执也不会自动重发。
 - **心跳应答自动适配**。每台网关独立判断，每次心跳只回复一次。常规应答连续两次在第三次心跳后静默超时，下次重连时试用短帧。短帧在同一连接至少应答 6 次且就绪 120 秒后仍有心跳，才会记住该网关的偏好。
-  - 如果短帧也在第三次心跳后超时，下次连接尝试一次新的应答格式 `06 F9`。每次心跳仍只回复一帧。该策略不写入配置，也不主动查询或定时重绑空调。
+  - 如果短帧也在第三次心跳后超时，下次连接尝试边缘主机的 8 字节应答 `5A A5 00 01 06 F9 5B B5`。每次心跳仍只回复一帧。该策略不写入配置，也不主动查询或定时重绑空调。
   - 诊断信息 `gateway.heartbeat_sessions` 中的 `cmd06_writes` 统计该应答的发送次数。`last_ac_status_s` 表示建立本次连接后最后收到空调状态时的秒数。请同时核对线控器和 HA 是否能双向同步。尚未用现场 3.15.5 固件验证。
 
 ## 微信交流群与反馈

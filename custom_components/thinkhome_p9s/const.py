@@ -344,7 +344,25 @@ AC_FAN_MAP: dict[int, str] = {
     4: "medium_high",
     5: "high",
 }
-FAN_TO_AC_SPEED: dict[str, int] = {v: k for k, v in AC_FAN_MAP.items()}
+# PX classes from the Ebrain catalog, speed labels from DeviceBaseCmds key 48.
+# Only assign physical labels where the source explicitly gives a direction.
+# Numbered speeds (e.g. Daikin 9005) retain the existing behavior.
+_PX_SPEED_NAMES = ("auto", "high", "medium", "low", "very_high", "very_low", "turbo", "quiet")
+PX_FAN_MAPS = {
+    class_no: {i: _PX_SPEED_NAMES[i] for i in values}
+    for classes, values in (
+        ("9008 9025 9065 9075 9085 9205 9245 9255 9285 9295 9325", (0, 1, 2, 3)),
+        ("9011 9315", (1, 2, 3, 4)),
+        ("9012 9115 9125 9155 9185", (1, 2, 3)),
+        ("9015 9045", (0, 1, 2, 3, 5)),
+        ("9035 9105 9195", (0, 1, 2, 3, 4, 5)),
+        ("9055", (0, 1, 2, 3, 4)),
+        ("9215", (1, 2, 3, 6, 7)),
+        ("9265", (0, 1, 2, 3, 7)),
+        ("9275", (0, 1, 2, 3, 4, 5, 6, 7)),
+    )
+    for class_no in classes.split()
+}
 
 AC_SWING_MAP: dict[int, str] = {
     0: "auto",
@@ -386,7 +404,15 @@ MUSIC_SOURCE_MAP: dict[int, str] = {
     5: "FM Radio",
     6: "USB / TF",
 }
-NAME_TO_MUSIC_SOURCE: dict[str, int] = {v: k for k, v in MUSIC_SOURCE_MAP.items()}
+# DeviceBaseCmds key 32. AVR and projector share HDMI1..4.
+PX_AV_SOURCES = {
+    "9169": {i + 26: name for i, name in enumerate(
+        ("HDMI1", "HDMI2", "HDMI3", "HDMI4", "HDMI5", "HDMI6", "A", "B", "C", "D")
+    )},
+    "9179": {i + 26: f"HDMI{i + 1}" for i in range(4)},
+    "9159": {},
+    "9189": {},
+}
 
 # P9X-CL curtain action values (firmware 0x08009480 L7310-7320 & sandbox actionSchema verified):
 #   action 1 (打开/open)  -> 0xF2
