@@ -1,4 +1,4 @@
-"""Automated unit & offline E2E test suite for ThinkHome P9S Local (v0.7.4b1).
+"""Automated unit & offline E2E test suite for ThinkHome P9S Local (v0.7.5).
 
 Runs with pure Python standard library (unittest) — no Home Assistant installation
 and no TCP port binding required (uses socket.socketpair for sandbox-friendly E2E).

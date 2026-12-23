@@ -7,7 +7,7 @@
 <p align="center">
   <a href="https://hacs.xyz/"><img src="https://img.shields.io/badge/HACS-Custom-41BDF5.svg" alt="HACS Custom" /></a>
   <a href="https://www.home-assistant.io/blog/2016/02/12/classifying-the-internet-of-things/#local-push"><img src="https://img.shields.io/badge/IoT%20Class-Local%20Push-green.svg" alt="IoT Class: Local Push" /></a>
-  <a href="custom_components/thinkhome_p9s/manifest.json"><img src="https://img.shields.io/badge/version-0.7.4--beta.1-blue.svg" alt="Version 0.7.4b1" /></a>
+  <a href="custom_components/thinkhome_p9s/manifest.json"><img src="https://img.shields.io/badge/version-0.7.5-blue.svg" alt="Version 0.7.5" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT" /></a>
 </p>
 
@@ -81,7 +81,7 @@
   <img src="assets/showcase_k8pro.png" alt="v0.7.0 K8pro 墙面面板与 P9S 主机控制界面" width="100%" />
 </p>
 
-- **仅手动校时**。本测试版停止自动校时，原来的自动校时设置不再生效。全局只读模式下不能手动校时。正式版 `0.7.3` 仍会自动校时。网关上报的时间仍用于诊断。
+- **仅手动校时**。从 `v0.7.3` 升级到 `v0.7.5` 后，插件停止自动校时，原有自动校时设置不再生效。全局只读模式下不能手动校时。网关上报的时间仍用于诊断。
   - 可在 P9S 主机页面点「同步面板时间」。按钮只表示向网关发送指令，**不代表面板已校准**。请对照手机检查墙上时钟，不要通过修改 HA 时区来补偿单块面板的误差。
   - 按钮属性和诊断文件中，`clock_sent_at` 是最近发送时间，`clock_source` 是触发来源，`last_time_sync`（诊断中为 `last_time_sync_iso`）为下发的目标时间。调用 `sync_time` 时带偏移量的时间会转换至 HA 时区。
   - `gateway_report_at` 是最近一次收到网关时间的时刻，`gateway_offset_seconds` 是当时网关相对 HA 的秒差（正值为快，无效日期为未知）。`gateway_report_prior_send_at` 保留收到样本前的最近发送时刻，`gateway_report_after_send` 表示样本是否晚于最新发送。它们不是确认帧。面板没有已验证的时间回读，`panel_clock_status` 为 `no_readback`。
