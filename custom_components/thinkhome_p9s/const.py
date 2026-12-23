@@ -38,6 +38,7 @@ FAM_DIMMER = 0x12
 FAM_THERMOSTAT = 0x13
 FAM_AC = 0x15
 FAM_FLOOR_HEAT = 0x16
+DEFAULT_FLOOR_ROUTES = (1, 2, 3, 4)  # P9X-DN can be silent until the first control.
 FAM_FRESH_AIR = 0x17
 FAM_MUSIC = 0x18
 FAM_RGBW = 0x19        # FUN_080258d4: RGBW color light (NOT generic door lock!)

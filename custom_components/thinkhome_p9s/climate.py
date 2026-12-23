@@ -29,6 +29,7 @@ from .const import (
     AC_FAN_MAP,
     AC_MODE_MAP,
     AC_SWING_MAP,
+    DEFAULT_FLOOR_ROUTES,
     FAN_TO_AC_SPEED,
     HVAC_TO_AC_MODE,
     HW_TYPE_P9X_DN,
@@ -105,7 +106,7 @@ class DynamicClimateManager:
         for tid, term in list(self._runtime.terminals.items()):
             if term.hw_type == HW_TYPE_P9X_DN and tid not in self._floor_seeded:
                 self._floor_seeded.add(tid)
-                for route in (1, 2, 3, 4):
+                for route in DEFAULT_FLOOR_ROUTES:
                     if (tid, route) not in self._floor_created:
                         self._floor_created.add((tid, route))
                         new_entities.append(ThinkHomeFloorHeatZone(self._runtime, tid, route))

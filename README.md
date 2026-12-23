@@ -7,7 +7,7 @@
 <p align="center">
   <a href="https://hacs.xyz/"><img src="https://img.shields.io/badge/HACS-Custom-41BDF5.svg" alt="HACS Custom" /></a>
   <a href="https://www.home-assistant.io/blog/2016/02/12/classifying-the-internet-of-things/#local-push"><img src="https://img.shields.io/badge/IoT%20Class-Local%20Push-green.svg" alt="IoT Class: Local Push" /></a>
-  <a href="custom_components/thinkhome_p9s/manifest.json"><img src="https://img.shields.io/badge/version-0.7.0-blue.svg" alt="Version 0.7.0" /></a>
+  <a href="custom_components/thinkhome_p9s/manifest.json"><img src="https://img.shields.io/badge/version-0.7.3-blue.svg" alt="Version 0.7.3" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT" /></a>
 </p>
 
@@ -66,6 +66,12 @@
 - **无缝接入苹果 HomeKit**：打开 Home Assistant 自带的 **HomeKit Bridge**，就能用 iPhone「家庭」App、Apple Watch、HomePod 和 Siri 控制全屋，体验比停服前的官方 App 更顺手。
 
 ---
+
+## 海林地暖面板解锁（v0.7.3）
+
+在 HA 的「ThinkHome 中央地暖」设备页，找到「配置」下的「解锁地暖面板 #N」。先核对对应地暖实体的 `route` 属性，再按相同编号的按钮。P9X-DN 默认列出 1–4 路，更多分区随上报出现。只操作已确认对应房间的分区。
+
+按钮只发送一次解锁指令，不改开关和设温。全局只读模式下无法发送。海林 9026 的 `panel_lock` 上报值为 0 表示解锁，2 表示全锁，空值表示尚未收到状态。已通过 P9S 固件离线回放，实际效果请以墙上能否调温为准。若提示未收到确认，先在面板上试调。
 
 ## v0.7.0 重点能力：K8pro 墙面面板满血复活
 

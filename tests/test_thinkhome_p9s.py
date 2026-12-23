@@ -1,4 +1,4 @@
-"""Automated unit & offline E2E test suite for ThinkHome P9S Local (v0.7.2).
+"""Automated unit & offline E2E test suite for ThinkHome P9S Local (v0.7.3).
 
 Runs with pure Python standard library (unittest) — no Home Assistant installation
 and no TCP port binding required (uses socket.socketpair for sandbox-friendly E2E).
@@ -752,6 +752,72 @@ class TestPureLiveDynamicDiscoveryAndControl(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self) -> None:
         await self.mock.stop()
+
+    async def test_floor_unlock_button_only_controls_selected_zone(self):
+        from unittest.mock import patch
+        from custom_components.thinkhome_p9s import DOMAIN, ThinkHomeRuntime, button
+        from homeassistant.exceptions import HomeAssistantError
+
+        client = P9SClient(
+            "192.0.2.44", expected_coord_id=self.gateway_coord, connection_factory=self.mock.connect,
+            post_login_wait=0.03, bind_interval=0.01, reconnect_delays=(0.04,),
+            discovery_window=0.04,
+        )
+        self.addAsyncCleanup(client.stop)
+        await client.start()
+        async with asyncio.timeout(3):
+            while not (client.state.ready and self.mock.discovery_closed_cleanly):
+                await asyncio.sleep(0.005)
+        runtime = ThinkHomeRuntime(client, self.gateway_coord)
+        hass = types.SimpleNamespace(data={DOMAIN: {"entry": runtime}})
+        entry = types.SimpleNamespace(entry_id="entry", async_on_unload=self.addCleanup)
+        buttons = []
+        await button.async_setup_entry(hass, entry, buttons.extend)
+
+        def unlocks():
+            return [b for b in buttons if isinstance(b, button.ThinkHomeUnlockFloorPanelButton)]
+
+        async def report(route, value, sub=0x81):
+            body = bytes.fromhex(self.tid_dn + "FFFE01") + bytes((sub, 0x16, 0, 0, route, 0, 0x10, 0, value))
+            await client._handle_frame(StreamParser5A().feed(build_5a(0, 0x90, body))[0])
+
+        self.assertEqual([b._route for b in unlocks()], [1, 2, 3, 4])
+        await report(2, 2)
+        await report(6, 2)
+        await report(6, 2)
+        self.assertEqual([(b._tid, b._route) for b in unlocks()],
+                         [(self.tid_dn, n) for n in (1, 2, 3, 4, 6)])
+        unlock = unlocks()[1]
+        client.state.ready = False
+        self.assertFalse(unlock.available)
+        with self.assertRaisesRegex(HomeAssistantError, "未就绪"):
+            await unlock.async_press()
+        client.state.ready = True
+        runtime.read_only = True
+        with self.assertRaisesRegex(HomeAssistantError, "只读"):
+            await unlock.async_press()
+        runtime.read_only = False
+        self.assertFalse(self.mock.cmd10_received)
+        self.assertTrue(unlock.available)
+        await unlock.async_press()
+        self.assertEqual(self.mock.cmd10_received, [(self.tid_dn, 2, 0x100000)])
+        self.assertEqual(client.state.floor_zones[self.tid_dn, 2].panel_lock, 0)
+        self.assertEqual(client.state.floor_zones[self.tid_dn, 6].panel_lock, 2)
+
+        # A different zone unlocking and the requested zone still locked cannot confirm.
+        async def mismatched_replies(raw):
+            self.assertEqual(raw, build_cmd10_floor_heat(raw[2], self.tid_dn, 6, 0x10, 0))
+            await report(2, 0, 0x11)
+            await report(6, 2)
+
+        send_lock = client.async_set_floor_panel_lock
+        with patch.object(client, "_send_raw", mismatched_replies), patch.object(
+            client, "async_set_floor_panel_lock", lambda *args: send_lock(*args, timeout=0.02)
+        ):
+            with self.assertRaisesRegex(HomeAssistantError, "未收到.*解锁确认"):
+                await unlocks()[-1].async_press()
+        self.assertEqual(client.state.floor_zones[self.tid_dn, 6].panel_lock, 2)
+        self.assertFalse(client._pending_cmd_acks)
 
     async def test_live_hot_add_all_platforms_and_default_writable(self) -> None:
         pkg = importlib.import_module("custom_components.thinkhome_p9s")
