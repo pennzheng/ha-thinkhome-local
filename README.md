@@ -7,7 +7,7 @@
 <p align="center">
   <a href="https://hacs.xyz/"><img src="https://img.shields.io/badge/HACS-Custom-41BDF5.svg" alt="HACS Custom" /></a>
   <a href="https://www.home-assistant.io/blog/2016/02/12/classifying-the-internet-of-things/#local-push"><img src="https://img.shields.io/badge/IoT%20Class-Local%20Push-green.svg" alt="IoT Class: Local Push" /></a>
-  <a href="custom_components/thinkhome_p9s/manifest.json"><img src="https://img.shields.io/badge/version-0.7.6-blue.svg" alt="Version 0.7.6" /></a>
+  <a href="custom_components/thinkhome_p9s/manifest.json"><img src="https://img.shields.io/badge/version-1.0.0-blue.svg" alt="Version 1.0.0" /></a>
   <a href="https://github.com/yiios/ha-thinkhome-local/stargazers"><img src="https://img.shields.io/github/stars/yiios/ha-thinkhome-local?style=flat&amp;logo=github" alt="GitHub Star 数" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT" /></a>
 </p>
@@ -30,7 +30,7 @@
 
 **安装要求：** 已接好总线设备的 ThinkHome P9S 网关，Home Assistant（HA）2024.1.0 或更高版本。建议 HA 和网关在同一网段。
 
-**当前版本：** 0.7.6。从旧版升级请先看[升级提醒](#升级提醒)，无需重新添加网关。
+**当前版本：** 1.0.0。从旧版升级请先看[升级提醒](#升级提醒)，无需重新添加网关。
 
 ## 快速安装
 
