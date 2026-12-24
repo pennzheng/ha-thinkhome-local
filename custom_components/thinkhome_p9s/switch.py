@@ -106,6 +106,10 @@ class ThinkHomeRelaySwitch(ThinkHomeEntity, SwitchEntity):
         self._attr_name = "开关"
 
     @property
+    def available(self) -> bool:
+        return super().available and (self._tid, self._channel) not in self._client.state.offline_relays
+
+    @property
     def is_on(self) -> bool | None:
         return self._client.state.switches.get((self._tid, self._channel))
 
@@ -113,7 +117,7 @@ class ThinkHomeRelaySwitch(ThinkHomeEntity, SwitchEntity):
     def extra_state_attributes(self) -> dict[str, Any]:
         st = self._client.state
         term = st.discovered_terminals.get(self._tid)
-        meter = st.power_meters.get(self._tid)
+        meter = st.meters_by_route.get((self._tid, self._channel))
         attrs: dict[str, Any] = {
             "terminal_id": self._tid,
             "channel": self._channel,

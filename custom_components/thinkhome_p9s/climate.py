@@ -26,8 +26,10 @@ from homeassistant.helpers.restore_state import RestoreEntity
 
 from . import ThinkHomeRuntime, get_runtime
 from .const import (
+    FAM_FLOOR_HEAT,
     AC_FAN_MAP,
     AC_MODE_MAP,
+    AC_MODE_RAW_LABELS,
     AC_SWING_MAP,
     DEFAULT_FLOOR_ROUTES,
     PX_FAN_MAPS,
@@ -187,8 +189,8 @@ class ThinkHomeACZone(_ThinkHomeClimateBase):
         ClimateEntityFeature.TARGET_TEMPERATURE
         | ClimateEntityFeature.FAN_MODE
         | ClimateEntityFeature.SWING_MODE
-        | ClimateEntityFeature.TURN_ON
-        | ClimateEntityFeature.TURN_OFF
+        | getattr(ClimateEntityFeature, "TURN_ON", 0)
+        | getattr(ClimateEntityFeature, "TURN_OFF", 0)
     )
 
     def __init__(
@@ -204,6 +206,11 @@ class ThinkHomeACZone(_ThinkHomeClimateBase):
 
     def _zone(self) -> ClimateZoneState | None:
         return self._client.state.ac_zones.get((self._tid, self._route))
+
+    @property
+    def available(self) -> bool:
+        z = self._zone()
+        return bool(super().available and (z is None or z.online is not False))
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
@@ -290,11 +297,15 @@ class ThinkHomeACZone(_ThinkHomeClimateBase):
             "write_allowed": self._runtime.write_allowed,
             "online_flag": z.online if z else None,
             "raw_mode": z.mode if z else None,
+            "raw_mode_label": AC_MODE_RAW_LABELS.get(z.mode) if z and z.mode is not None else None,
             "raw_fan_speed": z.fan_speed if z else None,
             "px_class": self._client.state.px_profiles.get(self._tid, {}).get("product_class"),
             "raw_wind_dir": z.wind_dir if z else None,
             "panel_lock": z.panel_lock if z else None,
             "raw_error_code": z.error_code if z else None,
+            "fault_status": z.fault_status if z else None,
+            "filter_status": z.filter_status if z else None,
+            "compressor_on": z.compressor_on if z else None,
         }
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
@@ -340,6 +351,13 @@ class ThinkHomeACZone(_ThinkHomeClimateBase):
         except ConnectionError as err:
             raise HomeAssistantError(f"设定 {self._attr_name} 温度失败：{err}") from err
 
+    async def async_set_panel_lock(self, lock_val: int) -> None:
+        self._ensure_write_allowed()
+        try:
+            await self._client.async_set_ac_panel_lock(self._tid, self._route, lock_val)
+        except (ConnectionError, ValueError) as err:
+            raise HomeAssistantError(f"设定 {self._attr_name} 面板锁失败：{err}") from err
+
     async def async_set_fan_mode(self, fan_mode: str) -> None:
         self._ensure_write_allowed()
         fan_val = self._fan_value(fan_mode)
@@ -370,8 +388,8 @@ class ThinkHomeFloorHeatZone(_ThinkHomeClimateBase):
     _attr_hvac_modes = [HVACMode.OFF, HVACMode.HEAT]
     _attr_supported_features = (
         ClimateEntityFeature.TARGET_TEMPERATURE
-        | ClimateEntityFeature.TURN_ON
-        | ClimateEntityFeature.TURN_OFF
+        | getattr(ClimateEntityFeature, "TURN_ON", 0)
+        | getattr(ClimateEntityFeature, "TURN_OFF", 0)
     )
 
     def __init__(
@@ -387,6 +405,11 @@ class ThinkHomeFloorHeatZone(_ThinkHomeClimateBase):
 
     def _zone(self) -> ClimateZoneState | None:
         return self._client.state.floor_zones.get((self._tid, self._route))
+
+    @property
+    def available(self) -> bool:
+        z = self._zone()
+        return bool(super().available and (z is None or z.online is not False))
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
@@ -448,7 +471,11 @@ class ThinkHomeFloorHeatZone(_ThinkHomeClimateBase):
             "target_temp_synced": bool(z and z.target_temp_c is not None),
             "raw_mode": z.mode if z else None,
             "valve_on": z.valve_on if z else None,
+            "settings": dict(self._client.state.resource_settings.get((self._tid, FAM_FLOOR_HEAT, self._route), {})),
             "panel_lock": z.panel_lock if z else None,
+            "online": z.online if z else None,
+            "fault_status": z.fault_status if z else None,
+            "fault_code": z.error_code if z else None,
             "note": "地暖从机仅在状态变化或下发控制时上报增量帧，首次调温后自动同步并持久记住设定温度。",
         }
 

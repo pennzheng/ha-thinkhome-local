@@ -2,15 +2,15 @@
   "config": {
     "step": {
       "user": {
-        "title": "Add ThinkHome P9S Local Gateway",
-        "description": "Zero-sandbox local discovery for ThinkHome P9S gateways (TCP 3030). All sub-devices are discovered live from P9S after connecting.",
+        "title": "Add ThinkHome Local Gateway",
+        "description": "Connect locally to a ThinkHome gateway (TCP 3030). Devices are discovered automatically after connection.",
         "menu_options": {
-          "scan_lan": "Auto-scan LAN for ThinkHome P9S (Recommended)",
-          "manual": "Enter P9S IP address manually"
+          "scan_lan": "Scan LAN for ThinkHome gateways (Recommended)",
+          "manual": "Enter gateway IP address manually"
         }
       },
       "scan_lan": {
-        "title": "Scan LAN for ThinkHome P9S",
+        "title": "Scan LAN for ThinkHome gateways",
         "description": "Scans the local /24 subnet via passive UDP 1011 + multi-round TCP 3030 handshake (~2-15s). Devices appear automatically once connected.",
         "data": {
           "subnet": "LAN /24 Subnet Prefix (e.g. 192.168.0)",
@@ -18,38 +18,38 @@
         }
       },
       "select_gateway": {
-        "title": "Select ThinkHome P9S Gateway",
-        "description": "Multiple ThinkHome P9S gateways were found on your LAN. Choose which one to add.",
+        "title": "Select ThinkHome Gateway",
+        "description": "Multiple ThinkHome gateways were found on your LAN. Choose which one to add.",
         "data": {
-          "host": "Discovered P9S Gateway"
+          "host": "Discovered Gateway"
         }
       },
       "manual": {
-        "title": "Connect to ThinkHome P9S",
-        "description": "Enter your P9S IP address (~2s handshake). All lighting, breaker, sensor, AC, floor-heating, and curtain devices are discovered live from P9S with no static lock.",
+        "title": "Connect to a ThinkHome Gateway",
+        "description": "Enter your gateway IP address (~2s handshake). All lighting, breaker, sensor, AC, floor-heating, and curtain devices are discovered automatically.",
         "data": {
-          "host": "P9S IP Address",
+          "host": "Gateway IP Address",
           "port": "TCP Port"
         }
       }
     },
     "error": {
-      "no_gateways_found": "No ThinkHome P9S gateway responded on this subnet. Check the /24 prefix or use manual IP entry.",
-      "cannot_connect": "Unable to connect or complete CMD 0x02/0x03 handshake with P9S. If USR-WIFI232 is rebooting (~20s), wait briefly and retry.",
-      "unknown": "Unexpected error while probing P9S."
+      "no_gateways_found": "No ThinkHome gateway responded on this subnet. Check the /24 prefix or use manual IP entry.",
+      "cannot_connect": "Unable to connect or complete CMD 0x02/0x03 handshake with the gateway. If USR-WIFI232 is rebooting (~20s), wait briefly and retry.",
+      "unknown": "Unexpected error while probing the gateway."
     },
     "abort": {
-      "already_configured": "This ThinkHome P9S gateway is already configured (its IP has been updated)."
+      "already_configured": "This ThinkHome gateway is already configured (its IP has been updated)."
     }
   },
   "options": {
     "step": {
       "init": {
-        "title": "ThinkHome P9S Runtime Options",
-        "description": "All discovered lighting (P8C), breakers (P9C), central AC (P9X-KT), floor heating (P9X-DN), and motorized curtains (P9X-CL) are controllable by default. Devices are dynamically fetched from P9S on every connection.",
+        "title": "ThinkHome Local Options",
+        "description": "All discovered lighting (P8C), breakers (P9C), central AC (P9X-KT), floor heating (P9X-DN), and motorized curtains (P9X-CL) are controllable by default. Devices are dynamically fetched from the gateway on every connection.",
         "data": {
           "read_only": "Global read-only observation mode (block all control writes)",
-          "rescan_now": "Trigger an immediate fresh P9S RS-485 bus discovery pass",
+          "rescan_now": "Rescan the RS-485 bus now",
           "ac_scan_once": "Observe AC zones once (reconnect this gateway and extend discovery to 90 seconds, no pairing)"
         }
       }

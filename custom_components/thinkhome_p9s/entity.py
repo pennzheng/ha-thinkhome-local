@@ -1,4 +1,4 @@
-"""Shared base entity for live dynamically discovered ThinkHome P9S Local devices."""
+"""Shared base entity for live dynamically discovered ThinkHome Local devices."""
 from __future__ import annotations
 
 from typing import Callable
@@ -7,7 +7,7 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity import Entity
 
 from . import ThinkHomeRuntime
-from .const import DOMAIN, HW_TYPE_P9S
+from .const import DOMAIN, HW_TYPE_CATALOG, HW_TYPE_P9S
 
 
 class ThinkHomeEntity(Entity):
@@ -40,11 +40,12 @@ class ThinkHomeEntity(Entity):
         st = self._client.state
         if self._is_gateway:
             suffix = self._runtime.coord_id[-4:]
+            profile = HW_TYPE_CATALOG[HW_TYPE_P9S]
             return DeviceInfo(
                 identifiers={(DOMAIN, self._runtime.coord_id)},
                 manufacturer="ThinkHome",
-                name=f"ThinkHome P9S 主机 ({suffix})",
-                model="P9S (THP-H9SGD)",
+                name=f"{profile.display_name} ({suffix})",
+                model=profile.model,
                 sw_version=st.fw_version,
             )
 

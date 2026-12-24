@@ -1,4 +1,4 @@
-"""Config flow and Options flow for ThinkHome P9S Local (instant setup, live discovery)."""
+"""Config flow and Options flow for ThinkHome Local (instant setup, live discovery)."""
 from __future__ import annotations
 
 import logging
@@ -10,6 +10,7 @@ from homeassistant import config_entries
 from homeassistant.const import CONF_HOST, CONF_PORT
 from homeassistant.core import callback
 
+from . import gateway_entry_title
 from .const import (
     CONF_AC_SCAN_ONCE,
     CONF_COORD_ID,
@@ -151,9 +152,8 @@ class ThinkHomeP9SConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             }
         )
 
-        suffix = cid[-4:]
         return self.async_create_entry(
-            title=f"ThinkHome P9S ({host} · {suffix})",
+            title=gateway_entry_title(host, cid),
             data={
                 CONF_HOST: host,
                 CONF_PORT: port,

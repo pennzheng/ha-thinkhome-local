@@ -9,32 +9,38 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 import socket
 from typing import Any
 
 from .px_catalog import PX_CATALOG
 from .const import (
+    BREAKER_HW_TYPES,
     CURTAIN_VAL_CLOSE,
     CURTAIN_VAL_OPEN,
     CURTAIN_VAL_STOP,
     DiscoveredTerminal,
     FAM_AC,
     FAM_CURTAIN,
-    FAM_CURTAIN_GRP,
     FAM_DIMMER,
     FAM_ENV_SENSOR,
-    FAM_F1F2,
+    FAM_F1F2 as FAM_F1F2,  # Keep the existing protocol import alias.
     FAM_FLOOR_HEAT,
     FAM_FRESH_AIR,
     FAM_KEYPAD_10,
     FAM_KEYPAD_15,
+    FAM_LEGACY_LOCK,
+    FAM_MACHINERY_AIR,
     FAM_METER,
     FAM_MUSIC,
     FAM_PANEL_BIND,
     FAM_PANEL_SYNC,
     FAM_RGBW,
+    FAM_SCENE_PROG,
     FAM_SECURITY,
     FAM_SWITCH,
+    FAM_SYSTEM_BASE,
+    FAM_THERMOSTAT,
     HW_TYPE_BREAKER_A,
     HW_TYPE_BREAKER_C,
     HW_TYPE_DIMMER_4CH,
@@ -65,9 +71,7 @@ from .const import (
     PANEL_OP_IND_COLOR,
     PANEL_OP_NIGHT_MODE,
     PANEL_OP_SHOW_ITEM,
-    PANEL_TARGET_CURTAIN,
     PANEL_TARGET_HA_EVENT,
-    PANEL_TARGET_LOCAL_SCENE,
     PANEL_TARGET_SWITCH,
     PANEL_TARGET_TYPE_MAP,
 )
@@ -75,85 +79,157 @@ from .const import (
 H5 = b"\x5a\xa5"
 T5 = b"\x5b\xb5"
 
-# Family 0x12 (Dimmer / CCT / DALI) CMD 0x10 ops
+# Family 0x12 (Dimmer / CCT / DALI) CMD 0x10 ops.
+# ThinkHome.Application.dll: 0xAB/0xAC are light-group values; 0xAD is driver metadata.
 DIM_OP_BRIGHTNESS = 0x00
 DIM_OP_CCT = 0xA4
 DIM_OP_MODE = 0xA8
-DIM_OP_AUX_BRI = 0xAD
-DIM_OP_AUX_CCT = 0xAC
+DIM_OP_GROUP_BRIGHTNESS = 0xAB
+DIM_OP_GROUP_CCT = 0xAC
+DIM_GROUP_MIN_KELVIN = 2700
+DIM_GROUP_MAX_KELVIN = 6500
+DIM_OP_DRIVER_TYPE = 0xAD
+# Backward-compatible names; they are no longer interpreted as per-channel aux values.
+DIM_OP_AUX_BRI = DIM_OP_GROUP_BRIGHTNESS
+DIM_OP_AUX_CCT = DIM_OP_GROUP_CCT
 
-# Family 0x15 (P9X-KT central AC) CMD 0x10 wire ops (firmware adds +0x10 -> 0x20..0x60)
+# Family 0x15 (P9X-KT central AC) CMD 0x10 wire ops.
 AC_OP_POWER = 0x10
 AC_OP_MODE = 0x20
 AC_OP_FAN = 0x30
 AC_OP_TARGET_TEMP = 0x40
+AC_OP_REMOTE_TEMP = 0x41
 AC_OP_WIND_DIR = 0x50
 AC_OP_ROOM_TEMP = 0x60
+AC_OP_ROOM_TEMP_AVG = 0x61
 AC_OP_PANEL_LOCK = 0x90
+AC_OP_FAULT_STATUS = 0xA0
 AC_OP_ERROR = 0xE0
 
-# Family 0x16 (P9X-DN floor heating) CMD 0x10 wire ops (firmware adds -0x70 -> 0x94..0xA0)
+# Family 0x16 (P9X-DN floor heating) CMD 0x10 wire ops.
 FLOOR_OP_POWER = 0x04  # wire inverted: 0=ON, 1=OFF
 FLOOR_OP_MODE = 0x05
 FLOOR_OP_TARGET_TEMP = 0x06
-FLOOR_OP_AUX = 0x07
+FLOOR_OP_HEATING = 0x07
 FLOOR_OP_ROOM_TEMP = 0x08
-FLOOR_OP_VALVE = 0x09
+FLOOR_OP_ONLINE = 0x09
 FLOOR_OP_PANEL_LOCK = 0x10
+FLOOR_OP_ROOM_TEMP_AVG = 0x11
+FLOOR_OP_FAULT_STATUS = 0x12
+FLOOR_OP_FAULT_CODE = 0x13
+# Legacy aliases: FLOOR_OP_VALVE used to point at 0x09, which is online in Application.dll.
+FLOOR_OP_AUX = FLOOR_OP_HEATING
+FLOOR_OP_VALVE = FLOOR_OP_HEATING
 
-# Family 0x17 (P9X-XF central fresh air / ERV) CMD 0x10 wire ops (DATA[19])
+# Family 0x17 (P9X-XF central fresh air / ERV) CMD 0x10 wire ops.
+FA_OP_ONLINE = 0x01
 FA_OP_POWER = 0x10
 FA_OP_MODE = 0x20
-FA_OP_FAN = 0x30
-FA_OP_BYPASS = 0x31
-FA_OP_AUX_HEAT = 0x32
+FA_OP_SUPPLY_FAN = 0x30
+FA_OP_EXHAUST_FAN = 0x31
+FA_OP_BYPASS = 0x32
+FA_OP_HUMIDITY = 0x40
+FA_OP_INDOOR_HUMIDITY = FA_OP_HUMIDITY
+FA_OP_HUMIDITY_AVG = 0x41
+FA_OP_OUTDOOR_HUMIDITY = 0x44
+FA_OP_OUTDOOR_HUMIDITY_AVG = 0x45
 FA_OP_TARGET_HUM = 0x46
 FA_OP_PM25 = 0x50
-FA_OP_CO2 = 0x58
-FA_OP_ROOM_TEMP = 0x60
-FA_OP_TARGET_TEMP = 0x66
-FA_OP_HUMIDITY = 0x70
-FA_OP_FILTER_RESET = 0x74
+FA_OP_VOC = 0x58
+FA_OP_INDOOR_TEMP = 0x60
+FA_OP_INDOOR_TEMP_AVG = 0x61
+FA_OP_OUTDOOR_TEMP = 0x64
+FA_OP_OUTDOOR_TEMP_AVG = 0x65
+FA_OP_FILTER_STATUS = 0x70
+FA_OP_FILTER_AUX_1 = 0x71
+FA_OP_FILTER_AUX_2 = 0x72
+FA_OP_ASSIST_WARM = 0x73
+FA_OP_AREFACTION = 0x74
 FA_OP_PANEL_LOCK = 0x90
+FA_OP_FAULT_STATUS = 0xA0
+FA_OP_FAULT_CODE = 0xE0
+# Compatibility aliases for existing entity consumers.
+FA_OP_FAN = FA_OP_SUPPLY_FAN
+FA_OP_ROOM_TEMP = FA_OP_INDOOR_TEMP
+FA_OP_AUX_HEAT = FA_OP_ASSIST_WARM
 
-# Family 0x18 (P9X-YY background music) CMD 0x10 wire ops (DATA[20])
+# Family 0x18 (P9X-YY background music) CMD 0x10 wire ops.
+MUS_OP_ONLINE = 0x01
 MUS_OP_POWER = 0x10
 MUS_OP_SOURCE = 0x20
 MUS_OP_VOLUME = 0x30
 MUS_OP_REMOTE = 0x31  # 9159 navigation, 9169 relative volume
 MUS_OP_TREBLE = 0x32
 MUS_OP_BASS = 0x34
+MUS_OP_TCON = 0x35
 MUS_OP_EFFECT = 0x36
 MUS_OP_MUTE = 0x38
 MUS_OP_PLAY_STATE = 0x50
 MUS_OP_TRACK = 0x51
 MUS_OP_PLAY_MODE = 0x53
 MUS_OP_TITLE = 0x56
+MUS_OP_LINKAGE = 0x60
 
-# Family 0x19 (RGBW color light, FUN_080258d4) CMD 0x10 wire ops (DATA[18])
+# Family 0x19 (RGBW color light, FUN_080258d4) CMD 0x10 wire ops.
 RGBW_OP_RGB = 0x00         # 3B RGB at DATA[19..21]
 RGBW_OP_TWO_BYTE = 0x02    # 2B CCT/value at DATA[20..21] (sel=0x10 verified!)
 RGBW_OP_BRIGHTNESS = 0x03  # 1B white/brightness at DATA[21]
 RGBW_OP_MODE = 0x20        # 1B mode at DATA[21]
-RGBW_OP_CCT = 0xA0         # RX compat
+RGBW_OP_CCT = 0xA0         # RX compatibility only
 
-# Family 0x21 / 0x22 (P9X-CL motorized curtains / groups) CMD 0x10 wire ops
+# Family 0x21 motor / family 0x22 legacy electric lock.
+CURTAIN_OP_LEGACY = 0x00
 CURTAIN_OP_POSITION = 0x10
 CURTAIN_OP_TILT = 0x20
+CURTAIN_OP_LIGHT = 0x03
+CURTAIN_OP_DRY = 0x04
+CURTAIN_OP_AIR_DRY = 0x05
+CURTAIN_OP_DISINFECT = 0x06
+CURTAIN_OP_ANION = 0x07
 CURTAIN_OP_QUERY = 0x90    # 7B RS-485 route status probe (FUN_08027214)
-CURTAIN_GRP_OP_POS = 0x10
-CURTAIN_GRP_OP_MODE = 0x40
-CURTAIN_GRP_OP_CALIB = 0xA0
+
+LOCK_OP_POWER = 0x10
+LOCK_OP_EVENT = 0x30
+LOCK_OP_CANCEL_ALARM = 0x40
+LOCK_OP_ONLINE = 0x01
+LOCK_OP_ERROR = 0x90
 
 # Family 0x31 (Security / binary sensors)
 SEC_OP_STATE = 0x00
+SEC_OP_ARM = 0x03
+SEC_OP_ALARM = 0x04
+SEC_OP_DOOR_EVENT = 0x05
 SEC_OP_BATTERY = 0x10
-SEC_OP_ARM = 0x20
-# Firmware verified (cmd10_e1_handler L12565 + FUN_08026d48):
-# Security writes MUST use sel=0x0F (24B DATA, op+0x10 -> 0xB2); sel=0x10 is no-op!
-SEC_CFG_OP_B2 = 0xA2
+SEC_OP_TX_BATTERY_FAULT = 0x20
+SEC_OP_TAMPER = 0x50
+SEC_OP_RSSI = 0x60
+SEC_CFG_SENSITIVITY = 0xA2
 
-_STATE_SUBCMDS = frozenset({0x11, 0x20, 0x21, 0x81})
+# Family 0x39 power detection wire ops.
+METER_OP_ONLINE = 0x10
+METER_OP_VALVE = 0x21
+METER_OP_LEAK = 0x22
+METER_OP_POWER = 0x01
+METER_OP_ENERGY = 0x02
+METER_OP_VOLTAGE = 0x03
+METER_OP_CURRENT = 0x04
+METER_OP_FREQUENCY = 0x05
+METER_OP_REACTIVE = 0x06
+METER_OP_APPARENT = 0x07
+METER_OP_POWER_FACTOR = 0x08
+METER_OP_COMM_FAULT = 0xE0
+METER_OP_OVERLOAD = 0xE1
+METER_OP_PROTECTION = 0xE2
+METER_OP_STATUS = 0xE3
+
+_METER_SCALED_OPS = (
+    METER_OP_POWER, METER_OP_VOLTAGE, METER_OP_CURRENT, METER_OP_FREQUENCY,
+    METER_OP_REACTIVE, METER_OP_APPARENT, METER_OP_POWER_FACTOR, 0x20,
+)
+_METER_SWITCH_OPS = (METER_OP_ONLINE, METER_OP_VALVE, METER_OP_LEAK)
+
+# 0x20 is a query, never an acknowledgement or a device state.
+_STATE_SUBCMDS = frozenset({0x11, 0x21, 0x81})
 
 
 def checksum_5a(cmd: int, data: bytes = b"") -> int:
@@ -185,6 +261,54 @@ def _parse_tid(tid_hex: str) -> bytes:
     if len(tid) != 8:
         raise ValueError(f"terminal ID must be 8 bytes, got {len(tid)}")
     return tid
+
+
+def normalize_tid(tid: str) -> str:
+    """Use the same eight bytes for routing, bindings, ACKs and wire data."""
+    return _parse_tid(tid).hex().upper()
+
+
+def _parse_panel_id_4(panel_id: str | None) -> bytes:
+    """Parse Application panelID (4 bytes) or accept an 8-byte terminal ID prefix."""
+    raw = (panel_id or "").replace(" ", "").replace(":", "").replace("-", "")
+    if not raw:
+        return b"\x00\x00\x00\x00"
+    try:
+        data = bytes.fromhex(raw)
+    except ValueError as err:
+        raise ValueError(f"panel_id must be hex, got {panel_id!r}") from err
+    if len(data) < 4:
+        raise ValueError(f"panel_id must be at least 4 bytes, got {len(data)}")
+    return data[:4]
+
+
+def _signed16(raw: int) -> int:
+    raw &= 0xFFFF
+    return raw - 0x10000 if raw & 0x8000 else raw
+
+
+def _signed_10(raw: int) -> float:
+    """Application.dll signed 16-bit temperature encoding (x10)."""
+    return round(_signed16(raw) / 10.0, 1)
+
+
+def _meter_scaled(attr: bytes) -> tuple[float, int, int] | None:
+    """Decode Application 0x39 compact/extended value.
+
+    Layout: [metric, meta, value(3B)...]. meta high nibble is the number of
+    decimal places; meta low nibble is sign (power) or phase index (V/A).
+    """
+    if len(attr) < 4:
+        return None
+    meta = attr[1]
+    scale = (meta >> 4) & 0x0F
+    index = meta & 0x0F
+    value_bytes = attr[2:5] if len(attr) >= 5 else attr[2:]
+    raw = int.from_bytes(value_bytes, "big")
+    if scale > 9:  # PowerDetectionFbk expects a decimal digit.
+        return None
+    divisor = 10 ** scale
+    return round(raw / divisor, 4), index, raw
 
 
 def build_cmd02_challenge(
@@ -243,22 +367,14 @@ def build_cmd08_time_sync(
     seq: int,
     coord_id_hex: str,
     dt: datetime | None = None,
-    *,
-    year_order: str = "little",
 ) -> bytes:
-    """CMD 0x08 sub 3: Sync wall clock to P9S gateway & broadcast on RS-485 (K8pro clock).
-
-    Firmware verified (frame_5a_parser 0x08013962..0x08013a36 & FUN_08011dec):
-      DATA = coord_id[8] + 00 03 08 + year[2] month day weekday hour min sec
-      Legacy replay uses LE year, Sunday 7. AttributeAct uses BE year, Sunday 0.
-      LEN  = 0x14 (19B DATA, 27B total). Safe in active sessions (unlike sub=2).
-    """
+    """AttributeAct.SyncDateTime: CMD 08/3, big-endian year and Sunday = 0."""
     cid = _parse_tid(coord_id_hex)
     now = dt if dt is not None else datetime.now()
     if not (1970 <= now.year <= 2099):
         raise ValueError(f"P9S year must be 1970..2099, got {now.year}")
-    weekday = now.isoweekday() % 7 if year_order == "big" else now.isoweekday()
-    payload = now.year.to_bytes(2, year_order) + bytes(
+    weekday = now.isoweekday() % 7
+    payload = now.year.to_bytes(2, "big") + bytes(
         (now.month, now.day, weekday, now.hour, now.minute, now.second)
     )
     return build_5a(seq, 0x08, cid + b"\x00\x03\x08" + payload)
@@ -400,13 +516,10 @@ def build_cmd10_panel_climate_bind(
     Firmware-verified (FUN_0800adf4 L9330-9418):
       payload12 = [0x01=bind|0x02=unbind, climate_type(1=AC/2=Floor/3=FreshAir), target_tid[8], route, 0x00]
     """
-    if climate_type not in PANEL_CLIMATE_TYPE_MAP:
-        raise ValueError(f"unsupported climate_type: {climate_type} (expected 1=AC, 2=Floor, 3=FreshAir)")
-    if not (1 <= int(route) <= 64):
-        raise ValueError(f"climate route must be 1..64, got {route}")
-    target_tid = _parse_tid(target_tid_hex)
-    payload = bytes((0x01 if bind else 0x02, climate_type)) + target_tid + bytes((int(route) & 0xFF, 0x00))
-    return build_cmd10_panel_cfg(seq, k8_tid_hex, PANEL_OP_CLIMATE_BIND, payload)
+    return build_cmd10_kswitch_setting(
+        seq, k8_tid_hex, 1, PANEL_OP_CLIMATE_BIND, set_cmd=1 if bind else 2,
+        mapping_type=climate_type, mapping_sequence=target_tid_hex, mapping_route=route,
+    )
 
 
 def terminal_to_global_ch(hw_type: int | None, physical_num: int | None, channel: int = 1) -> int | None:
@@ -615,6 +728,33 @@ def build_cmd10_panel_key_led(
     return build_5a(seq, 0x10, data)
 
 
+def build_cmd10_payload(
+    seq: int,
+    tid_hex: str,
+    sel: int,
+    family: int,
+    route: int,
+    payload: bytes,
+    *,
+    retain: int = 0x0000,
+) -> bytes:
+    """Build CMD 0x10 with an arbitrary post-route payload.
+
+    ThinkHome.Application.dll emits several layouts longer than the classic
+    four-byte d18..d21 payload (for example D1 00 00 00 <state>).  The P9S
+    command payload is therefore kept variable-length here.
+    """
+    tid = _parse_tid(tid_hex)
+    data = (
+        b"\x00"
+        + tid
+        + b"\x00\x00\x00\x00"
+        + bytes((sel & 0xFF, family & 0xFF, (retain >> 8) & 0xFF, retain & 0xFF, route & 0xFF))
+        + bytes(payload)
+    )
+    return build_5a(seq, 0x10, data)
+
+
 def build_cmd10_raw(
     seq: int,
     tid_hex: str,
@@ -626,15 +766,15 @@ def build_cmd10_raw(
     d20: int = 0,
     d21: int = 0,
 ) -> bytes:
-    """Universal 22-byte DATA CMD 0x10 builder for any P9S family/selector."""
-    tid = _parse_tid(tid_hex)
-    data = (
-        b"\x00"
-        + tid
-        + b"\x00\x00\x00\x00"
-        + bytes((sel & 0xFF, family & 0xFF, 0x00, 0x00, route & 0xFF, d18 & 0xFF, d19 & 0xFF, d20 & 0xFF, d21 & 0xFF))
+    """Universal four-byte CMD 0x10 builder for any P9S family/selector."""
+    return build_cmd10_payload(
+        seq,
+        tid_hex,
+        sel,
+        family,
+        route,
+        bytes((d18 & 0xFF, d19 & 0xFF, d20 & 0xFF, d21 & 0xFF)),
     )
-    return build_5a(seq, 0x10, data)
 
 
 def build_cmd10_single_power(
@@ -659,15 +799,15 @@ def build_cmd10_dimmer(
     """CMD 0x10: Dimmer / CCT / DALI control (family 0x12, CH 1..64)."""
     if not (1 <= channel <= 64):
         raise ValueError(f"dimmer channel must be 1..64, got {channel}")
-    if op in (DIM_OP_CCT, DIM_OP_AUX_CCT):
-        tid = _parse_tid(tid_hex)
-        data = (
-            b"\x00"
-            + tid
-            + b"\x00\x00\x00\x00\x10\x12\x00\x00"
-            + bytes((channel, 0x00, 0x00, op & 0xFF, (value >> 8) & 0xFF, value & 0xFF))
+    if op in (DIM_OP_CCT, DIM_OP_GROUP_CCT):
+        return build_cmd10_payload(
+            seq,
+            tid_hex,
+            0x10,
+            FAM_DIMMER,
+            channel,
+            bytes((0x00, 0x00, op & 0xFF, (value >> 8) & 0xFF, value & 0xFF)),
         )
-        return build_5a(seq, 0x10, data)
     return build_cmd10_raw(seq, tid_hex, 0x10, FAM_DIMMER, channel, 0, 0, op, value)
 
 
@@ -711,7 +851,11 @@ def build_cmd10_fresh_air(
     """CMD 0x10: P9X-XF central fresh air / ERV control (family 0x17)."""
     if not (1 <= route <= 64):
         raise ValueError(f"fresh air route must be 1..64, got {route}")
-    return build_cmd10_raw(seq, tid_hex, 0x10, FAM_FRESH_AIR, route, 0, op, 0, value)
+    if not (0 <= value <= 0xFFFF):
+        raise ValueError(f"fresh air value must be 0..65535, got {value}")
+    return build_cmd10_raw(
+        seq, tid_hex, 0x10, FAM_FRESH_AIR, route, 0, op, (value >> 8) & 0xFF, value & 0xFF
+    )
 
 
 def build_cmd10_music(
@@ -749,8 +893,20 @@ def build_cmd10_rgbw(
 
 
 def build_cmd10_f1_lock(seq: int, tid_hex: str, *, unlock: bool) -> bytes:
-    """CMD 0x10: Smart door lock control via sel=0x0F, family=0x91, d18=0xD1."""
-    return build_cmd10_raw(seq, tid_hex, 0x0F, FAM_F1F2, 1, 0xD1, 0, 0, 1 if unlock else 0)
+    """Application D1 terminal-lock setting (sel=0x0F fam=0x91).
+
+    Kept under its historical name for callers that explicitly opt in to the
+    F1/0x91 compatibility path.  The payload matches Application.dll's
+    SystemBaseSetAct.lockSetting: D1 00 00 00 <status>.
+    """
+    return build_cmd10_payload(
+        seq,
+        tid_hex,
+        0x0F,
+        FAM_SYSTEM_BASE,
+        1,
+        bytes((0xD1, 0x00, 0x00, 0x00, 1 if unlock else 0)),
+    )
 
 
 def build_cmd10_curtain(
@@ -765,43 +921,6 @@ def build_cmd10_curtain(
     if not (1 <= route <= 64):
         raise ValueError(f"curtain route must be 1..64, got {route}")
     return build_cmd10_raw(seq, tid_hex, 0x10, FAM_CURTAIN, route, 0, 0, op, value)
-
-
-def build_cmd10_curtain_group(
-    seq: int,
-    tid_hex: str,
-    route: int,
-    op: int,
-    value: int,
-) -> bytes:
-    """CMD 0x10: Curtain/window group variant (family 0x22, FUN_080187d0)."""
-    if not (1 <= route <= 64):
-        raise ValueError(f"curtain group route must be 1..64, got {route}")
-    return build_cmd10_raw(seq, tid_hex, 0x10, FAM_CURTAIN_GRP, route, 0, 0, op, value)
-
-
-def build_cmd10_security_cfg(
-    seq: int,
-    tid_hex: str,
-    zone: int,
-    op: int = SEC_CFG_OP_B2,
-    val16: int = 1,
-) -> bytes:
-    """CMD 0x10: Security config/arm write (family 0x31, sel=0x0F, 24-byte DATA, FUN_08026d48).
-
-    Firmware verified: sel=0x10 is a no-op in cmd10_generic_handler (L12258);
-    real writes MUST use sel=0x0F with 24-byte DATA (DATA[21]=op, DATA[22..23]=u16BE).
-    """
-    if not (1 <= zone <= 64):
-        raise ValueError(f"security zone must be 1..64, got {zone}")
-    tid = _parse_tid(tid_hex)
-    data = (
-        b"\x00"
-        + tid
-        + b"\x00\x00\x00\x00\x0f\x31\x00\x00"
-        + bytes((zone, 0x00, 0x00, 0x00, op & 0xFF, (val16 >> 8) & 0xFF, val16 & 0xFF))
-    )
-    return build_5a(seq, 0x10, data)
 
 
 def build_cmd10_keypad_scene(
@@ -830,21 +949,516 @@ def build_cmd10_query(
     route: int = 1,
     op: int = 0,
 ) -> bytes:
-    """CMD 0x10: Active read-only status query for silent slaves.
+    """CMD 0x10 active query/search, following the Application.dll layouts.
 
-    - 0x21 curtain: sel=0x10, op=0x90 (7-byte RS-485 probe)
-    - 0x22 curtain group: sel=0x20, d20=op
-    - 0x39 meter / 0x62 panel sync: sel=0x20, d18=op
+    Only expose query layouts handled by the P9S TCP dispatcher.
+    - 0x21 curtain: sel=0x10, op=0x90 (RS-485 status probe)
+    - 0x22 legacy lock: sel=0x20, route, 00 00 10 00
+    - 0x39 meter: sel=0x20, route, <op> 00 00 00 00 (Application defaults op=0x02)
+    - 0x62 panel sync: sel=0x20, route, <op> 00 00 00 00
     """
     if not (1 <= route <= 64):
         raise ValueError(f"query route must be 1..64, got {route}")
     if family == FAM_CURTAIN:
         return build_cmd10_curtain(seq, tid_hex, route, 0, op=CURTAIN_OP_QUERY)
-    if family == FAM_CURTAIN_GRP:
-        return build_cmd10_raw(seq, tid_hex, 0x20, family, route, 0, 0, op, 0)
-    if family in (FAM_METER, FAM_PANEL_SYNC):
-        return build_cmd10_raw(seq, tid_hex, 0x20, family, route, op, 0, 0, 0)
+    if family == FAM_LEGACY_LOCK:
+        return build_cmd10_payload(seq, tid_hex, 0x20, family, route, b"\x00\x00\x10\x00")
+    if family == FAM_METER:
+        probe = 0x02 if op == 0 else op
+        return build_cmd10_payload(seq, tid_hex, 0x20, family, route, bytes((probe, 0, 0, 0, 0)))
+    if family == FAM_PANEL_SYNC:
+        return build_cmd10_payload(seq, tid_hex, 0x20, family, route, bytes((op, 0, 0, 0, 0)))
     raise ValueError(f"active query not supported for family 0x{family:02X}")
+
+
+def build_cmd10_dimmer_config(
+    seq: int,
+    tid_hex: str,
+    channel: int,
+    setting: int,
+    value: int = 0,
+    *,
+    action: int = 0,
+) -> bytes:
+    """Family 0x12 settings using Application AdjustRelayAct layouts.
+
+    setting is 0xA0 (period), 0xA1 (min), 0xA2 (max), 0xA3 (curve),
+    0xA4 (CCT), or 0xA5 (fade rate).
+    """
+    if not (1 <= channel <= 64):
+        raise ValueError(f"dimmer channel must be 1..64, got {channel}")
+    if setting not in range(0xA0, 0xA6):
+        raise ValueError("unsupported dimmer setting")
+    if setting == 0xA3:
+        payload = bytes((0x00, 0x00, setting, action, value))
+    else:
+        if not (0 <= value <= 0xFFFF):
+            raise ValueError(f"dimmer setting value must be 0..65535, got {value}")
+        payload = bytes((0x00, 0x00, setting, (value >> 8) & 0xFF, value & 0xFF))
+    sel = 0x10 if setting == 0xA4 else 0x0F
+    return build_cmd10_payload(seq, tid_hex, sel, FAM_DIMMER, channel, payload)
+
+
+def build_cmd10_dimmer_group(
+    seq: int,
+    tid_hex: str,
+    group: int,
+    kind: str | int,
+    value: int,
+) -> bytes:
+    """Family 0x12 light-group control (Application SettingAct G branch).
+
+    kind: 'brightness'/'ab' (0xAB) or 'cct'/'ac' (0xAC).
+    """
+    if not (1 <= group <= 64):
+        raise ValueError(f"dimmer group must be 1..64, got {group}")
+    if isinstance(kind, str):
+        normalized = kind.strip().lower()
+        if normalized in ("brightness", "bri", "ab", "0xab"):
+            op = DIM_OP_GROUP_BRIGHTNESS
+        elif normalized in ("cct", "color_temp", "ac", "0xac"):
+            op = DIM_OP_GROUP_CCT
+        else:
+            raise ValueError(f"unsupported dimmer group kind: {kind}")
+    else:
+        op = int(kind)
+    if op == DIM_OP_GROUP_BRIGHTNESS:
+        if not (0 <= value <= 0xFF):
+            raise ValueError("dimmer group brightness must be 0..255")
+        payload = bytes((0x00, 0x00, op, value & 0xFF))
+    elif op == DIM_OP_GROUP_CCT:
+        if not (0 <= value <= 0xFFFF):
+            raise ValueError("dimmer group CCT must be 0..65535")
+        payload = bytes((0x00, 0x00, op, (value >> 8) & 0xFF, value & 0xFF))
+    else:
+        raise ValueError(f"unsupported dimmer group op: 0x{op:02X}")
+    return build_cmd10_payload(seq, tid_hex, 0x10, FAM_DIMMER, group, payload)
+
+
+def build_cmd10_color_period(seq: int, tid_hex: str, route: int, seconds: float) -> bytes:
+    """Family 0x19 AdjustColorLightAct.ActionPeriodAdjust (A0 00 00 <u16>)."""
+    if not (1 <= route <= 64):
+        raise ValueError(f"RGBW route must be 1..64, got {route}")
+    scaled = int(round(float(seconds) * 10.0))
+    if not (0 <= scaled <= 0xFFFF):
+        raise ValueError("color period out of range")
+    payload = bytes((0xA0, 0x00, 0x00, (scaled >> 8) & 0xFF, scaled & 0xFF))
+    return build_cmd10_payload(seq, tid_hex, 0x0F, FAM_RGBW, route, payload)
+
+
+def build_cmd10_music_tcon(
+    seq: int, tid_hex: str, route: int, action: int, value: int
+) -> bytes:
+    """Family 0x18 AudioMusicAct.ControlTcon: 00 value 35 action."""
+    if not (1 <= route <= 64):
+        raise ValueError(f"music route must be 1..64, got {route}")
+    return build_cmd10_payload(
+        seq,
+        tid_hex,
+        0x10,
+        FAM_MUSIC,
+        route,
+        bytes((0x00, value & 0xFF, MUS_OP_TCON, action & 0xFF)),
+    )
+
+
+def build_cmd10_curtain_legacy(
+    seq: int, tid_hex: str, route: int, action: int
+) -> bytes:
+    """Family 0x21 legacy motor command: 0=stop, 1=open, 2=close."""
+    if not (1 <= route <= 64):
+        raise ValueError(f"curtain route must be 1..64, got {route}")
+    if action not in (0, 1, 2):
+        raise ValueError("legacy curtain action must be 0=stop, 1=open, or 2=close")
+    return build_cmd10_payload(
+        seq, tid_hex, 0x10, FAM_CURTAIN, route, bytes((0x00, 0x00, 0x00, action))
+    )
+
+
+def build_cmd10_curtain_function(
+    seq: int, tid_hex: str, route: int, function: int, value: int
+) -> bytes:
+    """Family 0x21 aux controls: light/aux/angle/position-style op at d20."""
+    if not (1 <= route <= 64):
+        raise ValueError(f"curtain route must be 1..64, got {route}")
+    if function not in (0x03, 0x04, 0x05, 0x06, 0x07, 0x10, 0x20):
+        raise ValueError("unsupported curtain function")
+    return build_cmd10_payload(
+        seq, tid_hex, 0x10, FAM_CURTAIN, route, bytes((0x00, 0x00, function, value))
+    )
+
+
+def build_cmd10_curtain_config(
+    seq: int, tid_hex: str, route: int, setting: int, value: int = 0
+) -> bytes:
+    """Family 0x21 configuration values A0/B0/C0/D0/E0 (5-byte post-route layout)."""
+    if not (1 <= route <= 64):
+        raise ValueError(f"curtain route must be 1..64, got {route}")
+    if setting not in (0xA0, 0xB0, 0xC0, 0xD0, 0xE0) or (setting == 0xA0 and value != 0):
+        raise ValueError("invalid curtain setting")
+    payload = bytes((0, 0, 0, setting, value))
+    return build_cmd10_payload(seq, tid_hex, 0x0F, FAM_CURTAIN, route, payload)
+
+
+def build_cmd10_legacy_lock(
+    seq: int,
+    tid_hex: str,
+    action: int,
+    *,
+    route: int = 1,
+) -> bytes:
+    """ThinkHome.Application family 0x22 legacy wired lock controls.
+
+    action: 0=close, 1=open, 2=emergency_open, 3=cancel_alarm,
+            4=set_code, 5=clear_code.
+    """
+    if not (1 <= route <= 64):
+        raise ValueError(f"legacy lock route must be 1..64, got {route}")
+    if action in (0, 1, 2):
+        return build_cmd10_payload(
+            seq,
+            tid_hex,
+            0x10,
+            FAM_LEGACY_LOCK,
+            route,
+            bytes((0x00, 0x00, LOCK_OP_POWER, action)),
+        )
+    if action == 3:
+        return build_cmd10_payload(
+            seq,
+            tid_hex,
+            0x10,
+            FAM_LEGACY_LOCK,
+            route,
+            bytes((0x00, 0x00, LOCK_OP_CANCEL_ALARM, 0x01)),
+        )
+    if action in (4, 5):
+        code = 0x01 if action == 4 else 0x00
+        return build_cmd10_payload(
+            seq,
+            tid_hex,
+            0x0F,
+            FAM_LEGACY_LOCK,
+            route,
+            bytes((0x00, 0x00, 0x00, 0xA0, code)),
+        )
+    raise ValueError(f"unsupported legacy lock action: {action}")
+
+
+def build_cmd10_trigger_sensor_cfg(
+    seq: int,
+    tid_hex: str,
+    route: int,
+    setting: int,
+    value: int | None = None,
+) -> bytes:
+    """P9S maps A2 to B2; the RS-485 handler rejects A0 (B0)."""
+    if not 1 <= route <= 64:
+        raise ValueError("trigger sensor route must be 1..64")
+    if setting != SEC_CFG_SENSITIVITY:
+        raise ValueError("P9S 仅支持触发传感器灵敏度 A2，不支持对码或清码")
+    if type(value) is not int or not 0 <= value <= 0xFFFF:
+        raise ValueError("an explicit 16-bit sensor setting is required")
+    payload = bytes((0, 0, 0, setting)) + value.to_bytes(2, "big")
+    return build_cmd10_payload(seq, tid_hex, 0x0F, FAM_SECURITY, route, payload)
+
+
+def build_cmd10_quantify_sensor_cfg(
+    seq: int,
+    tid_hex: str,
+    route: int,
+    setting: int,
+    value: int | float | str,
+) -> bytes:
+    """QuantifySensorAct.SettingCalibration uses signed hundredths."""
+    if not 1 <= route <= 64 or setting not in (0x30, 0x31, 0x32, 0x33):
+        raise ValueError("invalid quantify sensor route or setting")
+    if setting == 0x33:
+        try:
+            amount = Decimal(str(value))
+        except InvalidOperation as err:
+            raise ValueError("invalid sensor calibration") from err
+        if not amount.is_finite() or not Decimal("-327.68") <= amount <= Decimal("327.67"):
+            raise ValueError("sensor calibration must be -327.68..327.67")
+        value = round(amount * 100) & 0xFFFF
+    if type(value) is not int or not 0 <= value <= 0xFFFF:
+        raise ValueError("sensor value must fit in 16 bits")
+    if setting == 0x30 and value not in (0, 0xFE, 0xFF):
+        raise ValueError("association must be 0, 254 or 255")
+    payload = bytes((setting, 0, 0)) + value.to_bytes(2, "big")
+    return build_cmd10_payload(seq, tid_hex, 0x0F, FAM_ENV_SENSOR, route, payload)
+
+
+def build_cmd10_power_detection_power(
+    seq: int, tid_hex: str, route: int, on: bool
+) -> bytes:
+    """Family 0x39 PowerDetectionAct Open/Close: 21 00 00 00 <state>."""
+    if not (1 <= route <= 64):
+        raise ValueError(f"power detection route must be 1..64, got {route}")
+    return build_cmd10_payload(
+        seq,
+        tid_hex,
+        0x10,
+        FAM_METER,
+        route,
+        bytes((METER_OP_VALVE, 0x00, 0x00, 0x00, 0x01 if on else 0x00)),
+    )
+
+
+def build_cmd10_power_detection_cfg(
+    seq: int,
+    tid_hex: str,
+    route: int,
+    setting: int,
+    value: int,
+) -> bytes:
+    """Family 0x39 PowerDetectionAct A0-A4 threshold/ratio settings."""
+    if not (1 <= route <= 64):
+        raise ValueError(f"power detection route must be 1..64, got {route}")
+    if setting not in (0xA0, 0xA1, 0xA2, 0xA3, 0xA4):
+        raise ValueError(f"unsupported power detection setting: 0x{setting:02X}")
+    if not (0 <= value <= 0xFFFF):
+        raise ValueError("power detection value must fit in 16 bits")
+    payload = bytes((setting, 0x00, 0x00, (value >> 8) & 0xFF, value & 0xFF))
+    return build_cmd10_payload(seq, tid_hex, 0x0F, FAM_METER, route, payload)
+
+
+def build_cmd10_ir_key(
+    seq: int, tid_hex: str, family: int, route: int, key_num: int, action: int
+) -> bytes:
+    """Family 0x41 infrared / 0x51 wireless key execute/learn (1/2)."""
+    if family not in (FAM_KEYPAD_10, FAM_KEYPAD_15):
+        raise ValueError(f"IR/wireless family must be 0x41 or 0x51, got 0x{family:02X}")
+    if not (1 <= route <= 64):
+        raise ValueError(f"IR/wireless route must be 1..64, got {route}")
+    if action not in (1, 2):
+        raise ValueError("remote action must be execute (1) or learn (2)")
+    return build_cmd10_payload(
+        seq,
+        tid_hex,
+        0x10,
+        family,
+        route,
+        bytes((0, 0, key_num, action)),
+    )
+
+
+def build_cmd10_system_base_setting(
+    seq: int,
+    tid_hex: str,
+    route: int,
+    setting: int,
+    value: int = 0,
+    *,
+    view_type: int = 0,
+    brand: int = 0,
+    protocol: int = 0,
+    model: int = 0,
+) -> bytes:
+    """Family 0x91 SystemBaseSetAct: D1-D5/DA/DB."""
+    if not (1 <= route <= 64):
+        raise ValueError(f"system-base route must be 1..64, got {route}")
+    if setting == 0xDA:
+        payload = bytes((setting, view_type, brand, protocol, model))
+    elif setting in (0xD2, 0xD5):
+        if not (0 <= value <= 0xFFFF):
+            raise ValueError("system-base minute value must fit in 16 bits")
+        payload = bytes((setting, 0x00, 0x00, (value >> 8) & 0xFF, value & 0xFF))
+    elif setting in (0xD1, 0xD3, 0xD4, 0xDB):
+        payload = bytes((setting, 0, 0, 0, value))
+    else:
+        raise ValueError("unsupported system-base setting")
+    return build_cmd10_payload(seq, tid_hex, 0x0F, FAM_SYSTEM_BASE, route, payload)
+
+
+def _encode_rule_value(value: bytes | bytearray | int | str) -> bytes:
+    """P9S stages exactly 18 bytes per item, including a three-byte value."""
+    if type(value) is int and 0 <= value <= 0xFFFFFF:
+        return value.to_bytes(3, "big")
+    if isinstance(value, str):
+        value = bytes.fromhex(value.replace(":", " "))
+    if not isinstance(value, (bytes, bytearray)) or len(value) != 3:
+        raise ValueError("local pattern value must be a 24-bit integer or exactly 3 bytes")
+    return bytes(value)
+
+
+def build_cmd10_local_pattern(
+    seq: int,
+    coord_tid_hex: str,
+    pattern_num: int,
+    total: int,
+    index: int,
+    target_tid_hex: str,
+    route_num: int,
+    res_type: int,
+    key_num: int,
+    value: bytes | bytearray | int | str,
+    delay_time: int = 0,
+) -> bytes:
+    """Family 0x92 CoordinatorBaseSetAct.writeLocalPattern.
+
+    Wire layout after the frame envelope:
+      0F 92 0000 <patternNum> 10 <total> <index> <target_tid[8]>
+      <routeNum> <resType> <keyNum> <value[3]> <delayTime u16BE>
+    """
+    # FUN_0800a83c first accepts 64, then masks the staging ID to six bits
+    # and compares it against the unmasked number. 64 cannot commit.
+    if type(pattern_num) is not int or not 1 <= pattern_num <= 63:
+        raise ValueError(f"pattern_num must be 1..63, got {pattern_num}")
+    if not 1 <= total <= 128:
+        raise ValueError(f"pattern item total must be 1..128, got {total}")
+    if not 1 <= index <= total:
+        raise ValueError(f"pattern item index must be 1..{total}, got {index}")
+    if not 1 <= route_num <= 64:
+        raise ValueError(f"pattern route must be 1..64, got {route_num}")
+    if not 0 <= res_type <= 0xFF:
+        raise ValueError(f"pattern res_type must be 0..255, got {res_type}")
+    if not 0 <= key_num <= 0xFF:
+        raise ValueError(f"pattern key_num must be 0..255, got {key_num}")
+    if not 0 <= delay_time <= 0xFFFF:
+        raise ValueError(f"pattern delay_time must be 0..65535, got {delay_time}")
+    target_tid = _parse_tid(target_tid_hex)
+    value_bytes = _encode_rule_value(value)
+    payload = (
+        bytes((0x10, total, index))
+        + target_tid
+        + bytes((route_num, res_type, key_num))
+        + value_bytes
+        + delay_time.to_bytes(2, "big")
+    )
+    return build_cmd10_payload(seq, coord_tid_hex, 0x0F, FAM_SCENE_PROG, pattern_num, payload)
+
+
+def panasonic_ir_route_key(key_index: int) -> tuple[int, int]:
+    """Match Application InfraredPanasonicAirAct's 1-based key remapping.
+
+    keyIndex 1..25 -> route 6/key 1..25; 26..50 -> route 7/key 1..25, etc.
+    """
+    idx = int(key_index)
+    if not 1 <= idx <= 25 * 59:
+        raise ValueError("Panasonic IR key index must be 1..1475")
+    route = 6 + (idx - 1) // 25
+    key = 1 + (idx - 1) % 25
+    if route > 64:
+        raise ValueError("Panasonic IR key index maps past route 64")
+    return route, key
+
+
+def build_cmd10_kswitch_state(
+    seq: int, tid_hex: str, route: int, key_num: int, value: int, *, selector: int = 0x10
+) -> bytes:
+    """Family 0x62 KSwitch state sync/query: key + 3-byte big-endian value."""
+    if not (1 <= route <= 64):
+        raise ValueError(f"KSwitch route must be 1..64, got {route}")
+    if not (0 <= value <= 0xFFFFFF):
+        raise ValueError("KSwitch value must fit in 24 bits")
+    if selector not in (0x10, 0x21):
+        raise ValueError("KSwitch selector must be 0x10 or 0x21")
+    payload = bytes((key_num,)) + value.to_bytes(3, "big")
+    return build_cmd10_payload(seq, tid_hex, selector, FAM_PANEL_SYNC, route, payload)
+
+
+def build_cmd10_kswitch_setting(
+    seq: int,
+    tid_hex: str,
+    route: int,
+    setting: int,
+    *,
+    set_cmd: int = 0,
+    mapping_type: int = 0,
+    mapping_sequence: str = "",
+    mapping_route: int = 0,
+    param_type: int = 0,
+    param_key: int = 0,
+    param_value: bytes | str = b"",
+    mode: int = 0,
+    rgb: tuple[int, int, int] = (255, 255, 255),
+) -> bytes:
+    """Family 0x62 KSwitchSet A0-A5/setting layouts from Application.dll."""
+    if not (1 <= route <= 64):
+        raise ValueError(f"KSwitch route must be 1..64, got {route}")
+    if setting == 0xA0:
+        if set_cmd not in (1, 2) or mapping_type not in PANEL_CLIMATE_TYPE_MAP or not 1 <= mapping_route <= 64:
+            raise ValueError("invalid KSwitch binding operation, target type or route")
+        seq_bytes = _parse_tid(mapping_sequence)
+        if not any(seq_bytes):
+            raise ValueError("KSwitch target TID cannot be zero")
+        payload = (
+            bytes((setting, set_cmd, mapping_type))
+            + seq_bytes
+            + bytes((mapping_route, 0x00))
+        )
+    elif setting == 0xA1:
+        if set_cmd not in (1, 2) or mapping_type not in (1, 2, 3, 4):
+            raise ValueError("invalid KSwitch display command or item")
+        payload = bytes((setting, set_cmd, mapping_type)) + b"\x00" * 10
+    elif setting == 0xA2:
+        raw_value = (
+            bytes.fromhex(param_value.replace(" ", "").replace(":", "").replace("-", ""))
+            if isinstance(param_value, str)
+            else bytes(param_value)
+        )
+        if not raw_value:
+            raise ValueError("KSwitch A2 requires a parameter value")
+        payload = bytes((setting, param_type, param_key)) + raw_value + b"\x00\x00"
+    elif setting == 0xA3:
+        if mode not in PANEL_NIGHT_MODE_MAP:
+            raise ValueError("invalid KSwitch night mode")
+        payload = bytes((setting, 0x00, mode)) + b"\x00" * 10
+    elif setting in (0xA4, 0xA5):
+        if len(rgb) != 3 or any(type(c) is not int or not 0 <= c <= 255 for c in rgb):
+            raise ValueError("expected three RGB bytes")
+        r, g, b = rgb
+        payload = bytes((setting, 0x00, r, g, b)) + b"\x00" * 8
+    else:
+        raise ValueError(f"unsupported KSwitch setting: 0x{setting:02X}")
+    return build_cmd10_payload(seq, tid_hex, 0x0F, FAM_PANEL_SYNC, route, payload)
+
+
+def build_cmd10_wall_switch(
+    seq: int,
+    tid_hex: str,
+    set_cmd: int,
+    category: int,
+    device_num: int = 0,
+    device_key: int = 0,
+    switch_num: int = 0,
+    switch_act: int = 0,
+    *,
+    layout: str = "write",
+    panel_id: str = "",
+    panel_num: int = 0,
+) -> bytes:
+    """Family 0x61 WallSwitchSet layouts from ThinkHome.Application.dll.
+
+    layout:
+      - write:     retain 0000, route=set_cmd, payload=category,devnum,devkey,switchnum,switchact
+      - wireless:  retain 0001, same + panelID[4] + panelNum
+      - status:    retain 0003, route=switch_num, payload=switchAct,panelID[4],panelNum,00,setCmd
+      - setting:   retain 0001, route=set_cmd, payload=category,opt,00*8
+    """
+    _parse_tid(tid_hex)
+    fields = (set_cmd, category, device_num, device_key, switch_num, switch_act, panel_num)
+    if any(type(v) is not int or not 0 <= v <= 255 for v in fields):
+        raise ValueError("WallSwitchSet fields must be bytes")
+    normalized = layout.strip().lower()
+    pid = _parse_panel_id_4(panel_id)
+    if normalized in ("write", "wireless"):
+        payload = bytes((category, device_num, device_key, switch_num, switch_act))
+        if normalized == "wireless":
+            payload += pid + bytes((panel_num,))
+        return build_cmd10_payload(
+            seq, tid_hex, 0x0F, FAM_PANEL_BIND, set_cmd, payload,
+            retain=0x0001 if normalized == "wireless" else 0,
+        )
+    if normalized == "status":
+        payload = bytes((switch_act,)) + pid + bytes((panel_num, 0, set_cmd))
+        return build_cmd10_payload(seq, tid_hex, 0x0F, FAM_PANEL_BIND, switch_num, payload, retain=3)
+    if normalized == "setting":
+        # FSetCategory and opt/action byte.
+        payload = bytes((category, device_num)) + b"\x00" * 8
+        return build_cmd10_payload(seq, tid_hex, 0x0F, FAM_PANEL_BIND, set_cmd, payload, retain=1)
+    raise ValueError(f"unsupported WallSwitchSet layout: {layout}")
 
 
 def decode_music_track_title(attr: bytes) -> str | None:
@@ -955,16 +1569,42 @@ class StreamParser5A:
 
 @dataclass
 class PowerMeterState:
+    online: bool | None = None
     voltage_v: float | None = None
     current_a: float | None = None
+    voltage_l1_v: float | None = None
+    voltage_l2_v: float | None = None
+    voltage_l3_v: float | None = None
+    current_l1_a: float | None = None
+    current_l2_a: float | None = None
+    current_l3_a: float | None = None
     power_w: float | None = None
     energy_raw: int | None = None
+    energy_kwh: float | None = None
+    reactive_power_var: float | None = None
+    apparent_power_va: float | None = None
     power_factor: float | None = None
+    # Kept for backwards compatibility. ThinkHome.Application.dll does not map 0x39/0x06 to temperature.
     temp_c: float | None = None
+    frequency_hz: float | None = None
+    # Backwards-compatible alias populated together with frequency_hz.
     freq_hz: float | None = None
-    overcurrent_limit_a: int | None = None
-    undervoltage_limit_v: int | None = None
-    overvoltage_limit_v: int | None = None
+    online_flag: bool | None = None
+    valve_open: bool | None = None
+    leak: bool | None = None
+    protection: int | None = None  # E2: clear / lower / upper
+    protection_value_raw: int | None = None
+    operating_status: int | None = None  # E3: normal / standby / warning
+    overload: bool | None = None
+    overload_value: int | None = None
+    comm_fault: bool | None = None
+    water_volume_m3: float | None = None
+    load_limit_raw: int | None = None
+    lower_limit_raw: int | None = None
+    upper_limit_raw: int | None = None
+    over_limit_action: int | None = None
+    meter_ratio: int | None = None
+    # Compatibility field; Application.dll family 0x91 D2 is work time, never a power limit.
     power_limit_w: int | None = None
 
 
@@ -999,6 +1639,7 @@ class RGBWState:
     g: int = 255
     b: int = 255
     brightness: int | None = None  # 0..100
+    last_nonzero_pct: int | None = None
     cct_kelvin: int | None = None
     mode: int | None = None
 
@@ -1020,8 +1661,11 @@ class ClimateZoneState:
     target_temp_c: float | None = None
     room_temp_c: float | None = None
     error_code: str | None = None
+    fault_status: bool | None = None
     valve_on: bool | None = None
     panel_lock: int | None = None
+    filter_status: int | None = None
+    compressor_on: bool | None = None
 
 
 @dataclass
@@ -1030,19 +1674,32 @@ class FreshAirState:
     power_on: bool | None = None
     mode: int | None = None
     fan_speed: int | None = None
+    exhaust_fan_speed: int | None = None
     bypass: int | None = None
     aux_heat: bool | None = None
+    assist_warm: bool | None = None
+    arefaction: bool | None = None
     target_temp_c: float | None = None
     target_hum: int | None = None
     pm25: int | None = None
+    voc: int | None = None
+    # Kept for compatibility; family 0x17/0x58 is VOC in ThinkHome.Application.dll.
     co2: int | None = None
     room_temp_c: float | None = None
-    humidity_pct: int | None = None
+    outdoor_temp_c: float | None = None
+    humidity_pct: float | None = None
+    outdoor_humidity_pct: float | None = None
+    filter_status: int | None = None
+    filter_aux_1: int | None = None
+    filter_aux_2: int | None = None
+    fault_status: bool | None = None
+    fault_code: int | None = None
     panel_lock: int | None = None
 
 
 @dataclass
 class MusicZoneState:
+    online: bool | None = None
     power_on: bool | None = None
     playback_state: int | None = None
     treble: int | None = None
@@ -1053,15 +1710,29 @@ class MusicZoneState:
     source: int | None = None
     play_mode: int | None = None
     track_title: str | None = None
+    linkage_state: int | None = None
 
 
 @dataclass
 class CurtainState:
     online: bool | None = None
+    legacy_state: int | None = None
     position: int | None = None
     tilt: int | None = None
     moving: bool | None = None
     raw_action: int | None = None
+    auxiliary: dict[int, int] = field(default_factory=dict)
+
+
+def _valid_security_value(op: int, val: int) -> bool:
+    """SecurityCommand and TriggerSensorFbk domains, before zone discovery."""
+    if op in (SEC_OP_STATE, SEC_OP_ARM, SEC_OP_ALARM, SEC_OP_TX_BATTERY_FAULT):
+        return val in (0, 1)
+    if op in (SEC_OP_DOOR_EVENT, SEC_OP_TAMPER):
+        return val in (0, 1, 2)
+    if op == SEC_OP_BATTERY:
+        return val <= 100 or val in (0xFE, 0xFF)
+    return op == SEC_OP_RSSI  # Includes the FD/FE/FF signal sentinels.
 
 
 @dataclass
@@ -1069,11 +1740,128 @@ class SecurityZoneState:
     triggered: bool | None = None
     armed: bool | None = None
     battery_pct: int | None = None
+    battery_low: bool | None = None
+    transmitter_battery_fault: bool | None = None
+    tamper: bool | None = None
+    rssi: int | None = None
+    rssi_raw: int | None = None
+    event: str | None = None
+    event_value: int | None = None
+    _active_triggers: dict[int, int] = field(default_factory=dict)
+
+    def update_trigger(self, op: int, val: int) -> None:
+        """A clear applies only to its source. Prefer active alarms over door and generic events."""
+        if val:
+            self._active_triggers[op] = val
+        else:
+            self._active_triggers.pop(op, None)
+        self.triggered = bool(self._active_triggers)
+        for source in (SEC_OP_ALARM, SEC_OP_DOOR_EVENT, SEC_OP_STATE):
+            if source in self._active_triggers:
+                op, val = source, self._active_triggers[source]
+                break
+        self.event_value = val
+        if op == SEC_OP_DOOR_EVENT:
+            self.event = {0: "closed", 1: "open", 2: "open_timeout"}.get(val, f"0x{val:02X}")
+        elif op == SEC_OP_ALARM:
+            self.event = "alarm" if val else None
+        else:
+            self.event = "triggered" if val else None
+
+
+@dataclass
+class DimmerGroupState:
+    confirmed: bool = False
+    on: bool | None = None
+    brightness: int | None = None
+    cct_kelvin: int | None = None
+    last_nonzero_pct: int | None = None
+
+
+@dataclass
+class LegacyLockState:
+    online: bool | None = None
+    locked: bool | None = None
+    alarm: bool | None = None
+    event: int | None = None
+    error_code: int | None = None
 
 
 @dataclass
 class F1LockState:
     locked: bool = True
+
+
+@dataclass
+class KSwitchBinding:
+    """HA-side KSwitch panel route -> target climate binding (family 0x62)."""
+
+    panel_tid: str
+    panel_route: int
+    bound_type: int  # 0=AC (0x15), 1=floor (0x16), 2=fresh air (0x17)
+    target_tid: str
+    target_route: int
+    direct_connection: bool = False
+    updated_at: str = ""
+
+    def __post_init__(self) -> None:
+        self.panel_tid = normalize_tid(self.panel_tid)
+        self.target_tid = normalize_tid(self.target_tid)
+        if (not 1 <= self.panel_route <= 64 or not 1 <= self.target_route <= 64
+                or self.bound_type not in (0, 1, 2)
+                or "0000000000000000" in (self.panel_tid, self.target_tid)):
+            raise ValueError("invalid KSwitch binding")
+
+    @property
+    def key(self) -> tuple[str, int, int]:
+        return self.panel_tid, self.panel_route, self.bound_type
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "panel_tid": self.panel_tid,
+            "panel_route": self.panel_route,
+            "bound_type": self.bound_type,
+            "target_tid": self.target_tid,
+            "target_route": self.target_route,
+            "direct_connection": self.direct_connection,
+            "updated_at": self.updated_at,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> KSwitchBinding:
+        return cls(
+            panel_tid=str(raw["panel_tid"]).upper(),
+            panel_route=int(raw["panel_route"]),
+            bound_type=int(raw["bound_type"]),
+            target_tid=str(raw["target_tid"]).upper(),
+            target_route=int(raw["target_route"]),
+            direct_connection=bool(raw.get("direct_connection", False)),
+            updated_at=str(raw.get("updated_at", "")),
+        )
+
+
+@dataclass
+class WaterHeaterState:
+    online: bool | None = None
+    power_on: bool | None = None
+    target_temp_c: float | None = None
+    current_temp_c: float | None = None
+    heating: bool | None = None
+
+
+@dataclass
+class MachineryAirState:
+    online: bool | None = None
+    power_on: bool | None = None
+    grade: int = 0
+
+
+@dataclass
+class RemoteControlState:
+    family: int
+    route: int
+    last_ok: bool | None = None
+    last_ts: str = ""
 
 
 @dataclass
@@ -1144,40 +1932,6 @@ class PanelKeyBinding:
 
 
 @dataclass
-class PanelClimateBinding:
-    """Recorded K8pro built-in HVAC screen binding (family 0x62 op=0xA0)."""
-
-    panel_tid: str
-    climate_type: int  # 1=AC, 2=Floor, 3=FreshAir
-    bound: bool
-    target_tid: str
-    route: int
-    updated_at: str = ""
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "panel_tid": self.panel_tid,
-            "climate_type": self.climate_type,
-            "climate_type_name": PANEL_CLIMATE_TYPE_MAP.get(self.climate_type, str(self.climate_type)),
-            "bound": self.bound,
-            "target_tid": self.target_tid,
-            "route": self.route,
-            "updated_at": self.updated_at,
-        }
-
-    @classmethod
-    def from_dict(cls, raw: dict[str, Any]) -> PanelClimateBinding:
-        return cls(
-            panel_tid=str(raw["panel_tid"]).upper(),
-            climate_type=int(raw["climate_type"]),
-            bound=bool(raw.get("bound", True)),
-            target_tid=str(raw.get("target_tid", "")).upper(),
-            route=int(raw.get("route", 1)),
-            updated_at=str(raw.get("updated_at", "")),
-        )
-
-
-@dataclass
 class RawDeviceState:
     family: int
     route: int
@@ -1200,6 +1954,7 @@ class P9SStateStore:
     gateway_time: dict[str, int] | None = None
     last_time_sync_iso: str | None = None
     time_sync_count: int = 0
+    upgrading: bool = False
     gateway_year_order: str | None = None
     clock_sent_year_order: str | None = None
     clock_sent_at: str | None = None
@@ -1211,14 +1966,16 @@ class P9SStateStore:
     bound_terminals: dict[str, dict[str, Any]] = field(default_factory=dict)
     discovered_terminals: dict[str, DiscoveredTerminal] = field(default_factory=dict)
     switches: dict[tuple[str, int], bool] = field(default_factory=dict)
+    offline_relays: set[tuple[str, int]] = field(default_factory=set)
     dimmers: dict[tuple[str, int], DimmerState] = field(default_factory=dict)
+    dimmer_groups: dict[tuple[str, int], DimmerGroupState] = field(default_factory=dict)
+    driver_types: dict[tuple[str, int], int] = field(default_factory=dict)
     rgbws: dict[tuple[str, int], RGBWState] = field(default_factory=dict)
-    power_meters: dict[str, PowerMeterState] = field(default_factory=dict)
+    meters_by_route: dict[tuple[str, int], PowerMeterState] = field(default_factory=dict)
     env_sensors: dict[str, EnvSensorState] = field(default_factory=dict)
     panel_displays: dict[str, PanelDisplayState] = field(default_factory=dict)
     panel_global: PanelGlobalConfig = field(default_factory=PanelGlobalConfig)
     panel_key_bindings: dict[tuple[str, int, int], PanelKeyBinding] = field(default_factory=dict)
-    panel_climate_bindings: dict[tuple[str, int], PanelClimateBinding] = field(default_factory=dict)
     panel_key_leds: dict[tuple[str, int], bool] = field(default_factory=dict)
     panel_learning_active: bool = False
     panel_learning_target: dict[str, Any] | None = None
@@ -1236,12 +1993,26 @@ class P9SStateStore:
     music_zones: dict[tuple[str, int], MusicZoneState] = field(default_factory=dict)
     curtains: dict[tuple[str, int], CurtainState] = field(default_factory=dict)
     security_zones: dict[tuple[str, int], SecurityZoneState] = field(default_factory=dict)
+    legacy_locks: dict[tuple[str, int], LegacyLockState] = field(default_factory=dict)
     f1_locks: dict[tuple[str, int], F1LockState] = field(default_factory=dict)
+    kswitch_bindings: dict[tuple[str, int, int], KSwitchBinding] = field(default_factory=dict)
+    water_heaters: dict[tuple[str, int], WaterHeaterState] = field(default_factory=dict)
+    machinery_airs: dict[tuple[str, int], MachineryAirState] = field(default_factory=dict)
+    remote_controls: dict[tuple[str, int, int], RemoteControlState] = field(default_factory=dict)
+    system_settings: dict[tuple[str, int], dict[int, int]] = field(default_factory=dict)
+    resource_settings: dict[tuple[str, int, int], dict[str, int | float]] = field(default_factory=dict)
+    work_running: dict[tuple[str, int], bool] = field(default_factory=dict)
+    work_minutes: dict[tuple[str, int], int] = field(default_factory=dict)
     raw_devices: dict[tuple[str, int, int], RawDeviceState] = field(default_factory=dict)
     # Bounded diagnostic telemetry caches (used by HA Download Diagnostics)
     cmd07_samples: dict[tuple[str, int], dict[str, Any]] = field(default_factory=dict)
     cmd90_samples: dict[tuple[str, int, int, int], dict[str, Any]] = field(default_factory=dict)
     recent_frames: list[dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def power_meters(self) -> dict[str, PowerMeterState]:
+        """Compatibility view for readers of the original single-route API."""
+        return {tid: meter for (tid, route), meter in self.meters_by_route.items() if route == 1}
 
     def _record_recent_frame(self, entry: dict[str, Any]) -> None:
         self.recent_frames.append(entry)
@@ -1279,7 +2050,7 @@ class P9SStateStore:
         """Serialize persisted K8pro key & climate bindings for HA storage."""
         return {
             "key_bindings": [b.to_dict() for b in self.panel_key_bindings.values()],
-            "climate_bindings": [b.to_dict() for b in self.panel_climate_bindings.values()],
+            "kswitch_bindings": [b.to_dict() for b in self.kswitch_bindings.values()],
         }
 
     def load_panel_bindings(self, data: dict[str, Any] | None) -> None:
@@ -1294,12 +2065,31 @@ class P9SStateStore:
                 self.panel_key_bindings[(b.panel_tid, b.key_num, b.gesture)] = b
             except (KeyError, TypeError, ValueError):
                 continue
+        # Older K8pro entries always addressed panel route 1 and never relayed
+        # through HA. Do not enable a second controller during migration.
         for item in data.get("climate_bindings", ()):
+            if not isinstance(item, dict) or not item.get("bound", True):
+                continue
+            try:
+                binding = KSwitchBinding(
+                    item["panel_tid"], 1, int(item["climate_type"]) - 1,
+                    item["target_tid"], int(item.get("route", 1)), True,
+                    str(item.get("updated_at", "")),
+                )
+                self.kswitch_bindings[binding.key] = binding
+            except (KeyError, TypeError, ValueError, AttributeError):
+                continue
+        for item in data.get("kswitch_bindings", ()):
             if not isinstance(item, dict):
                 continue
             try:
-                cb = PanelClimateBinding.from_dict(item)
-                self.panel_climate_bindings[(cb.panel_tid, cb.climate_type)] = cb
+                binding = KSwitchBinding.from_dict(item)
+                prior = self.kswitch_bindings.get(binding.key)
+                if prior is None or binding.updated_at > prior.updated_at or (
+                    binding.updated_at == prior.updated_at
+                    and (binding.target_tid, binding.target_route) == (prior.target_tid, prior.target_route)
+                ):
+                    self.kswitch_bindings[binding.key] = binding
             except (KeyError, TypeError, ValueError):
                 continue
 
@@ -1318,6 +2108,13 @@ class P9SStateStore:
         if 1970 <= sample.year <= 2099:
             local = received_at.replace(tzinfo=None, microsecond=0)
             self.gateway_offset_seconds = int((sample - local).total_seconds())
+
+    @property
+    def gateway_clock_needs_sync(self) -> bool:
+        """EdgeServer reads the year as big-endian; invalid dates compare unequal."""
+        return self.gateway_time is not None and (
+            self.gateway_year_order != "big" or self.gateway_offset_seconds != 0
+        )
 
     def clock_diagnostics(self) -> dict[str, Any]:
         return {
@@ -1394,6 +2191,16 @@ class P9SStateStore:
                 dt_info = decode_p9s_datetime(payload)
                 self.gateway_time = dt_info
                 events.append({"type": "time_request", "tid": tid, "time": dt_info})
+            elif (
+                subtype == 4 and d[8] == 0 and plen == 1 and len(d) == 12
+                and (tid == self.coord_id or tid in self.discovered_terminals)
+            ):
+                # AttributeUploadCommand: transfer request / block ACK, then success or failure.
+                status = payload[0]
+                if status in (0x43, 0x06):
+                    self.upgrading = True
+                elif status in (0x53, 0x46) or status >= 0xF0:
+                    self.upgrading = False
             elif subtype == 5 and len(payload) >= 5:
                 hw_type = (payload[0] << 8) | payload[1]
                 version = f"{payload[2]}.{payload[3]}.{payload[4]}"
@@ -1422,8 +2229,6 @@ class P9SStateStore:
         sub_cmd = d[11]
         family = d[12]
         body = d[13:]
-        term = self._ensure_discovered(tid)
-        term.families_seen.add(family)
         now_iso = datetime.now().isoformat(timespec="seconds")
         route_key = (
             body[2]
@@ -1452,6 +2257,18 @@ class P9SStateStore:
                 "body_hex": body.hex().upper(),
             }
         )
+
+        # This ACK originates from the coordinator, not a discoverable terminal.
+        if sub_cmd == 0x1F and family == FAM_SCENE_PROG:
+            if len(body) == 8 and body[:2] == b"\x00\x00" and body[3] == 0x10:
+                events.append({
+                    "type": "local_pattern_ack", "tid": tid, "route": body[2],
+                    "total": body[4], "index": body[5], "ok": body[7] == 1,
+                })
+            return events
+
+        term = self._ensure_discovered(tid)
+        term.families_seen.add(family)
 
         # 0. K8pro / wall-panel button binding ACK & LED ACK: sub_cmd=0x1F, family=0x61
         # Must run BEFORE the body[:2] == 00 00 guard because body[1] carries sub (0=key, 1/2=RF, 3=LED)!
@@ -1568,17 +2385,19 @@ class P9SStateStore:
             # Ignore other sub=1/2/global-cfg 0x1F 0x61 echoes without polluting raw_devices
             return events
 
-        if len(body) < 3 or body[:2] != b"\x00\x00":
+        if len(body) < 3:
             return events
 
+        # bytes 13..14 of the CMD 0x90 report are Application Retain; route is byte 15.
+        retain = (body[0] << 8) | body[1]
         route = body[2]
         attr = body[3:]
 
-        # SystemBaseSetFbk: route 1 here is a terminal-wide setting, not an
-        # indoor unit. A DB report is an independent operating-mode sample.
-        if sub_cmd == 0x1F and family == FAM_F1F2 and route == 1 and len(attr) == 5:
-            if attr[0] == 0xDA:
-                profile = decode_px_profile(attr)
+        # DA/DB describe the terminal. D1/D2/D4/D5 address individual resources.
+        if sub_cmd == 0x1F and family == FAM_SYSTEM_BASE and 1 <= route <= 64 and len(attr) >= 5:
+            op = attr[0]
+            if route == 1 and op == 0xDA:
+                profile = decode_px_profile(attr[:5])
                 profile["last_ts"] = now_iso
                 if self.px_profiles.get(tid, {}).get("product_class") != profile.get("product_class"):
                     self.px_revision += 1
@@ -1586,14 +2405,153 @@ class P9SStateStore:
                 if attr[1] == FAM_AC:
                     self.ac_da_reports[tid] = profile
                 return events
-            if attr[:4] == b"\xDB\x00\x00\x00":
+            if route == 1 and op == 0xDB and attr[:4] == b"\xDB\x00\x00\x00":
                 self.px_operating_modes[tid] = {"operate_type": attr[4], "last_ts": now_iso}
                 return events
+            if op in (0xD1, 0xD2, 0xD3, 0xD4, 0xD5):
+                value = ((attr[3] << 8) | attr[4]) if op in (0xD2, 0xD5) else attr[4]
+                # D3 is a terminal attribute. Keep the wire route for ACK matching.
+                self.system_settings.setdefault((tid, 1 if op == 0xD3 else route), {})[op] = value
+                if op == 0xD1 and (tid, route) in self.f1_locks:
+                    self.f1_locks[(tid, route)].locked = value == 0
+                events.append(
+                    {
+                        "type": "system_base",
+                        "tid": tid,
+                        "route": route,
+                        "op": op,
+                        "val": value,
+                    }
+                )
+                return events
+
+        # SystemBaseFbk normal 0x91 report: type 2 carries continuous work
+        # minutes (B:) and a "still running" flag. Application never treats D1
+        # in this path as a door-lock state.
+        if sub_cmd in _STATE_SUBCMDS and family == FAM_SYSTEM_BASE and attr[:1] == b"\x02":
+            if len(attr) != 4:
+                return events
+            if route and attr[3] in (0, 1):
+                work_minutes = (attr[1] << 8) | attr[2]
+                key = (tid, route)
+                running = attr[3] == 1
+                # Keep the episode across TCP reconnects; a stop/reset re-arms it.
+                was_active = self.work_running.get(key) and self.work_minutes.get(key, 0) > 0
+                self.work_minutes[key] = work_minutes
+                self.work_running[key] = running
+                events.append(
+                    {
+                        "type": "work_time",
+                        "tid": tid,
+                        "route": route,
+                        "val": work_minutes,
+                        "still_running": running,
+                        "remind": running and work_minutes > 0 and not was_active,
+                    }
+                )
+                return events
+
+        # ReportAnalyzer splits 1F by family. Keep configuration echoes separate
+        # from actuator state: an A0 echo does not prove successful pairing.
+        if sub_cmd == 0x1F and retain == 0 and route and len(attr) == 5:
+            if family in (FAM_LEGACY_LOCK, FAM_SECURITY) and attr[:4] == b"\x00\x00\x00\xA0":
+                if attr[4] in (0, 1):
+                    self.resource_settings.setdefault((tid, family, route), {})["code_action"] = attr[4]
+                    events.append({
+                        "type": "lock_code" if family == FAM_LEGACY_LOCK else "sensor_code",
+                        "tid": tid, "route": route, "op": 0xA0, "val": attr[4],
+                    })
+                    return events
+            name = None
+            value = int.from_bytes(attr[3:5], "big")
+            if family == FAM_ENV_SENSOR:
+                name = {0x30: "association_raw", 0x31: "threshold_1_raw",
+                        0x32: "threshold_2_raw", 0x33: "calibration"}.get(attr[0])
+                if attr[0] == 0x33:
+                    value = _signed16(value) / 100
+            elif family == FAM_CURTAIN:
+                name = {0x90: "motor_type", 0xA0: "address", 0xB0: "direction",
+                        0xC0: "manual_pull", 0xD0: "travel", 0xE0: "angle_factor"}.get(attr[3])
+                value = attr[4]
+            elif family == FAM_FLOOR_HEAT and attr[1] == 0xA0:
+                name = "floor_a0_raw"
+            if name:
+                self.resource_settings.setdefault((tid, family, route), {})[name] = value
+                events.append({"type": "resource_setting", "tid": tid, "family": family,
+                               "route": route, "setting": name, "val": value})
+                return events
+
+        # 0b. AO water heater: family 0x13 (AOWaterHeaterFbk)
+        if sub_cmd in (0x81, 0x21) and family == FAM_THERMOSTAT and route and len(attr) == 4:
+            op, val = attr[2], attr[3]
+            if op in (0x01, 0x02, 0x03, 0x04, 0x20):
+                is_new = (tid, route) not in self.water_heaters
+                wh = self.water_heaters.setdefault((tid, route), WaterHeaterState())
+                if route not in term.water_heater_routes:
+                    term.water_heater_routes.append(route)
+                wh.online = True
+                if op == 0x01:
+                    wh.power_on = val != 0
+                    if not wh.power_on:
+                        wh.heating = False
+                elif op == 0x02:
+                    wh.target_temp_c = float(val)
+                elif op == 0x03:
+                    wh.current_temp_c = float(val)
+                elif op == 0x20:
+                    wh.heating = val != 0
+                events.append(
+                    {"type": "water_heater", "tid": tid, "route": route, "op": op, "val": val, "is_new": is_new}
+                )
+                return events
+
+        # 0c. Machinery air: family 0x14 (MachineryAirFbk)
+        if sub_cmd in (0x81, 0x21) and family == FAM_MACHINERY_AIR and route and len(attr) == 4:
+            is_on = any(attr[:4])
+            grade = attr[3] if is_on else 0
+            is_new = (tid, route) not in self.machinery_airs
+            ma = self.machinery_airs.setdefault((tid, route), MachineryAirState())
+            if route not in term.machinery_air_routes:
+                term.machinery_air_routes.append(route)
+            ma.online = True
+            ma.power_on = is_on
+            ma.grade = grade
+            events.append(
+                {
+                    "type": "machinery_air",
+                    "tid": tid,
+                    "route": route,
+                    "op": 0x00,
+                    "val": grade,
+                    "on": is_on,
+                    "is_new": is_new,
+                }
+            )
+            return events
 
         # 1. Switch / relay status: family 0x11
-        if sub_cmd in _STATE_SUBCMDS and family == FAM_SWITCH and len(attr) >= 4:
-            is_on = attr[3] != 0
+        if sub_cmd in _STATE_SUBCMDS and family == FAM_SWITCH:
+            if retain or not 1 <= route <= 64 or len(attr) != 4 or attr[:2] != b"\x00\x00":
+                return events
+            # RelayCommand distinguishes 01/00 (offline) from relay values.
+            if attr[2] == 0x01:
+                if attr[3] not in (0, 1):
+                    return events
+                if attr[3]:
+                    self.offline_relays.discard((tid, route))
+                else:
+                    self.offline_relays.add((tid, route))
+                events.append({"type": "relay_online", "tid": tid, "channel": route, "online": bool(attr[3])})
+                return events
+            # Accept relay reports and local F0 echoes before restoring or confirming power.
+            if attr[2] not in (0x00, 0xF0) or attr[3] not in (0x00, 0xFF):
+                return events
+            self.offline_relays.discard((tid, route))
+            is_on = attr[3] == 0xFF
             self.switches[(tid, route)] = is_on
+            # A confirmed P9C OFF ends the episode even without a 0x91 stop.
+            if not is_on and term.hw_type in BREAKER_HW_TYPES and (tid, route) in self.work_running:
+                self.work_running[(tid, route)] = False
             if route not in term.switch_channels:
                 term.switch_channels.append(route)
             if route == 1 and is_on:
@@ -1611,110 +2569,255 @@ class P9SStateStore:
 
         # 2. Dimmer / CCT / DALI light: family 0x12
         if sub_cmd in _STATE_SUBCMDS and family == FAM_DIMMER and len(attr) >= 4:
+            op = attr[2]
+
+            # 0xAB group brightness, 0xAC group CCT, 0xAD driver metadata.
+            # These must never create or mutate a single-channel DimmerState.
+            if op in (DIM_OP_GROUP_BRIGHTNESS, DIM_OP_GROUP_CCT):
+                expected_length = 4 if op == DIM_OP_GROUP_BRIGHTNESS else 5
+                if not 1 <= route <= 64 or len(attr) != expected_length:
+                    return events
+                val = int.from_bytes(attr[3:], "big")
+                events.append(
+                    {
+                        "type": "dimmer_group",
+                        "tid": tid,
+                        "route": route,
+                        "op": op,
+                        "val": val,
+                    }
+                )
+                # A local 0x11 echo can acknowledge a write, but cannot establish state.
+                if sub_cmd not in (0x81, 0x21):
+                    return events
+                if op == DIM_OP_GROUP_CCT:
+                    # Keep the last valid report so a bad sample cannot revoke HA color support.
+                    if DIM_GROUP_MIN_KELVIN <= val <= DIM_GROUP_MAX_KELVIN:
+                        self.dimmer_groups.setdefault((tid, route), DimmerGroupState()).cct_kelvin = val
+                elif val <= 100 or val == 0xFF:
+                    grp = self.dimmer_groups.setdefault((tid, route), DimmerGroupState())
+                    if val != 0:  # Ambiguous AB 00 alone cannot discover a group.
+                        grp.confirmed = True
+                    grp.on = val not in (0, 0xFF)
+                    grp.brightness = val if grp.on else 0
+                    if grp.on:
+                        grp.last_nonzero_pct = val
+                return events
+
+            if op == DIM_OP_DRIVER_TYPE:
+                val = attr[3]
+                self.driver_types[(tid, route)] = val
+                events.append(
+                    {
+                        "type": "dimmer_metadata",
+                        "tid": tid,
+                        "route": route,
+                        "op": op,
+                        "val": val,
+                    }
+                )
+                return events
+
+            # Only create a real dimmer entity for a known single-channel op.
+            if op not in (DIM_OP_BRIGHTNESS, 0x01, 0x20, DIM_OP_CCT, DIM_OP_MODE, 0x10):
+                return events
+
             is_new = (tid, route) not in self.dimmers
             dm = self.dimmers.setdefault((tid, route), DimmerState())
             if route not in term.dimmer_channels:
                 term.dimmer_channels.append(route)
-            op = attr[2]
             val = attr[3]
+            event_val = val
             if op == 0x01:
                 dm.online = val != 0
             elif op == 0x20:
                 dm.overload = val != 0
-            elif op in (DIM_OP_BRIGHTNESS, DIM_OP_AUX_BRI):
-                # AdjustRelayAct.Close uses FF for brightness. Older reports
-                # may also carry zero. Normalize both for the UI and ACKs.
-                if op == DIM_OP_BRIGHTNESS and val == 0xFF:
-                    val = 0
-                if val == 0xFF:
-                    dm.on = True
-                    dm.brightness = dm.brightness or 100
+            elif op == DIM_OP_BRIGHTNESS:
+                # Application AdjustRelayFbk: 00000000 and 000000FF are OFF.
+                if val in (0x00, 0xFF):
+                    dm.on = False
+                    dm.brightness = 0
+                    event_val = 0
                 else:
-                    dm.brightness = min(100, val)
-                    dm.on = val > 0
-                    if 1 <= val <= 100:
-                        dm.last_nonzero_pct = val
-            elif op in (DIM_OP_CCT, DIM_OP_AUX_CCT) and len(attr) >= 5:
+                    pct = min(100, val)
+                    dm.brightness = pct
+                    dm.on = pct > 0
+                    if pct > 0:
+                        dm.last_nonzero_pct = pct
+                    event_val = pct
+            elif op == DIM_OP_CCT and len(attr) >= 5:
                 val = (attr[3] << 8) | attr[4]
                 dm.cct_kelvin = val
+                event_val = val
             elif op in (DIM_OP_MODE, 0x10):
                 dm.mode = val
-            else:
+            events.append(
+                {
+                    "type": "dimmer",
+                    "tid": tid,
+                    "route": route,
+                    "op": op,
+                    "val": event_val,
+                    "is_new": is_new,
+                }
+            )
+            return events
+
+        # 3. Electrical telemetry & thresholds: family 0x39
+        if sub_cmd in _STATE_SUBCMDS and family == FAM_METER:
+            if not route or not attr:
                 return events
-            events.append({"type": "dimmer", "tid": tid, "route": route, "op": op, "val": val, "is_new": is_new})
+            metric = attr[0]
+            # ReportAnalyzer uses Retain's third nibble for width. Keep the
+            # legacy 4-byte readings and switches, never short energy or alarms.
+            width = 9 if (retain & 0xF0) == 0x10 else 5
+            legacy = retain == 0 and len(attr) == 4 and (
+                metric in _METER_SCALED_OPS or metric in _METER_SWITCH_OPS
+            )
+            if len(attr) != width and not legacy:
+                return events
+            state_val = attr[3] if legacy else attr[4]
+            if metric in _METER_SWITCH_OPS or metric in (
+                METER_OP_COMM_FAULT, METER_OP_OVERLOAD, METER_OP_PROTECTION, METER_OP_STATUS
+            ):
+                maximum = 2 if metric in (METER_OP_PROTECTION, METER_OP_STATUS) else 1
+                if state_val > maximum:
+                    return events
+            elif metric != METER_OP_ENERGY and metric not in _METER_SCALED_OPS:
+                return events
+            decoded = None
+            if metric in _METER_SCALED_OPS:
+                decoded = _meter_scaled(attr)
+                if decoded is None:
+                    return events
+            meter = self.meters_by_route.setdefault((tid, route), PowerMeterState())
+            field_name = None
+            if metric == METER_OP_POWER and decoded is not None:
+                value, index, _ = decoded
+                # meta low nibble == 1 marks negative power in PowerDetectionFbk.
+                meter.power_w = -value if index == 1 else value
+                field_name = "power_w"
+            elif metric == METER_OP_ENERGY:
+                raw = int.from_bytes(attr[1:], "big")
+                meter.energy_raw = raw
+                # Application uses the low Retain nibble to select 1/1000 vs 1/100 kWh.
+                meter.energy_kwh = round(raw / 1000.0, 3) if (retain & 0x0F) == 1 else round(raw / 100.0, 3)
+                field_name = "energy_kwh"
+            elif metric in (METER_OP_VOLTAGE, METER_OP_CURRENT) and decoded is not None:
+                value, phase, _ = decoded
+                if metric == METER_OP_VOLTAGE:
+                    if phase == 0:
+                        meter.voltage_v = value
+                        field_name = "voltage_v"
+                    elif 1 <= phase <= 3:
+                        setattr(meter, f"voltage_l{phase}_v", value)
+                        phases = [v for v in (meter.voltage_l1_v, meter.voltage_l2_v, meter.voltage_l3_v) if v is not None]
+                        if phases:
+                            meter.voltage_v = round(sum(phases) / len(phases), 2)
+                        field_name = f"voltage_l{phase}_v"
+                else:
+                    if phase == 0:
+                        meter.current_a = value
+                        field_name = "current_a"
+                    elif 1 <= phase <= 3:
+                        setattr(meter, f"current_l{phase}_a", value)
+                        phases = [v for v in (meter.current_l1_a, meter.current_l2_a, meter.current_l3_a) if v is not None]
+                        if phases:
+                            meter.current_a = round(sum(phases) / len(phases), 2)
+                        field_name = f"current_l{phase}_a"
+            elif metric == METER_OP_FREQUENCY and decoded is not None:
+                value, _, _ = decoded
+                meter.frequency_hz = value
+                meter.freq_hz = value
+                field_name = "frequency_hz"
+            elif metric == METER_OP_REACTIVE and decoded is not None:
+                value, index, _ = decoded
+                meter.reactive_power_var = -value if index == 1 else value
+                field_name = "reactive_power_var"
+            elif metric == METER_OP_APPARENT and decoded is not None:
+                value, index, _ = decoded
+                meter.apparent_power_va = -value if index == 1 else value
+                field_name = "apparent_power_va"
+            elif metric == METER_OP_POWER_FACTOR and decoded is not None:
+                value, index, _ = decoded
+                meter.power_factor = -value if index == 1 else value
+                field_name = "power_factor"
+            elif metric == 0x20 and decoded is not None:
+                meter.water_volume_m3 = decoded[0]
+                field_name = "water_volume_m3"
+            elif metric == METER_OP_ONLINE:
+                meter.online = meter.online_flag = bool(state_val)
+                field_name = "online"
+            elif metric == METER_OP_VALVE:
+                meter.valve_open = bool(state_val)
+                field_name = "valve_open"
+            elif metric == METER_OP_LEAK:
+                meter.leak = bool(state_val)
+                field_name = "leak"
+            elif metric == METER_OP_COMM_FAULT:
+                meter.comm_fault = bool(attr[4])
+                field_name = "comm_fault"
+            elif metric == METER_OP_OVERLOAD:
+                meter.overload = bool(attr[4])
+                meter.overload_value = int.from_bytes(attr[2:4], "big")
+                field_name = "overload"
+            elif metric == METER_OP_PROTECTION:
+                meter.protection = attr[4]
+                meter.protection_value_raw = int.from_bytes(attr[2:4], "big")
+                field_name = "protection"
+            elif metric == METER_OP_STATUS:
+                meter.operating_status = attr[4]
+                field_name = "operating_status"
+            if field_name:
+                # Fresh measurements restore this route; fault/config echoes do not.
+                if metric == METER_OP_ENERGY or metric in _METER_SCALED_OPS:
+                    meter.online = meter.online_flag = True
+                events.append({
+                    "type": "power_meter", "tid": tid, "route": route,
+                    "metric": field_name, "value": getattr(meter, field_name),
+                })
             return events
 
-        # 3. Electrical telemetry & thresholds: family 0x39 + 0x1F 0x91 D2
-        if sub_cmd in _STATE_SUBCMDS and family == FAM_METER and len(attr) >= 5:
-            meter = self.power_meters.setdefault(tid, PowerMeterState())
+        if sub_cmd == 0x1F and family == FAM_METER:
+            if not route or retain != 0 or len(attr) != 5 or not 0xA0 <= attr[0] <= 0xA4:
+                return events
             metric = attr[0]
-            val16 = (attr[3] << 8) | attr[4]
-            if metric == 0x03:
-                meter.voltage_v = round(val16 / 100.0, 2)
-                events.append({"type": "power_meter", "tid": tid, "metric": "voltage_v", "value": meter.voltage_v})
-            elif metric == 0x04:
-                meter.current_a = round(val16 / 100.0, 2)
-                events.append({"type": "power_meter", "tid": tid, "metric": "current_a", "value": meter.current_a})
-            elif metric == 0x01:
-                meter.power_w = round(val16 / 100.0, 2)
-                events.append({"type": "power_meter", "tid": tid, "metric": "power_w", "value": meter.power_w})
-            elif metric == 0x02:
-                meter.energy_raw = (attr[1] << 24) | (attr[2] << 16) | (attr[3] << 8) | attr[4]
-                events.append({"type": "power_meter", "tid": tid, "metric": "energy_raw", "value": meter.energy_raw})
-            elif metric == 0x05:
-                meter.power_factor = round(val16 / 100.0, 2)
-                events.append({"type": "power_meter", "tid": tid, "metric": "power_factor", "value": meter.power_factor})
-            elif metric == 0x06:
-                t = round(val16 / 100.0, 2)
-                if attr[1] == 0x01:
-                    t = -t
-                meter.temp_c = t
-                events.append({"type": "power_meter", "tid": tid, "metric": "temp_c", "value": meter.temp_c})
-            elif metric == 0x08:
-                meter.freq_hz = round(val16 / 100.0, 2)
-                events.append({"type": "power_meter", "tid": tid, "metric": "freq_hz", "value": meter.freq_hz})
-            return events
-
-        if sub_cmd == 0x1F and family == FAM_METER and len(attr) >= 5:
-            meter = self.power_meters.setdefault(tid, PowerMeterState())
-            metric = attr[0]
+            meter = self.meters_by_route.setdefault((tid, route), PowerMeterState())
             val16 = (attr[3] << 8) | attr[4]
             if metric == 0xA0:
-                meter.overcurrent_limit_a = val16
+                meter.load_limit_raw = val16
             elif metric == 0xA1:
-                meter.undervoltage_limit_v = val16
+                meter.lower_limit_raw = val16
             elif metric == 0xA2:
-                meter.overvoltage_limit_v = val16
-            events.append({"type": "power_meter_cfg", "tid": tid})
-            return events
-
-        if sub_cmd == 0x1F and family == FAM_F1F2 and len(attr) >= 5 and attr[0] == 0xD2:
-            meter = self.power_meters.setdefault(tid, PowerMeterState())
-            meter.power_limit_w = (attr[3] << 8) | attr[4]
-            events.append({"type": "power_meter_cfg", "tid": tid})
+                meter.upper_limit_raw = val16
+            elif metric == 0xA3:
+                meter.over_limit_action = val16
+            else:  # 0xA4
+                meter.meter_ratio = val16
+            events.append({"type": "power_meter_cfg", "tid": tid, "route": route, "op": metric, "val": val16})
             return events
 
         # 4. Multi-metric environmental sensors: family 0x32
         # Firmware decompiled_annotated.c:
         #   - K8pro routes 2..9 (L31034-31113)
-        #   - 8-in-1 env monitor (0x001D) routes 0x21..0x27 & mirror 0x41..0x47 (L32846-32944, L14417-14484):
-        #       0x21/0x41=temp, 0x22/0x42=hum, 0x23/0x43=lux, 0x24/0x44=pm25,
-        #       0x25/0x45=co2, 0x26/0x46=voc (dec100), 0x27/0x47=noise_db (LAB_0800f888 single-byte attr[1]).
+        #   - 8-in-1 env monitor (0x001D) routes 0x21..0x27 & mirror 0x41..0x47
+        # ThinkHome.Application.dll QuantifySensorFbk: attr[0] sign (01/21 negative),
+        # attr[1] integer, attr[2] hundredths, attr[3] optional thousandths.
         if sub_cmd in _STATE_SUBCMDS and family == FAM_ENV_SENSOR and len(attr) >= 4:
             env = self.env_sensors.setdefault(tid, EnvSensorState())
-            dec = round(attr[1] + attr[2] / 100.0, 2)
+            negative = attr[0] in (0x01, 0x21)
+            dec = attr[1] + attr[2] / 100.0 + (attr[3] / 1000.0 if len(attr) > 3 else 0.0)
+            if negative:
+                dec = -dec
+            dec = round(dec, 3)
             dec100 = attr[1] * 100 + attr[2]
             if route in (2, 0x21, 0x41):
-                if attr[0] & 0x01:
-                    dec = -dec
                 env.temp_c = dec
                 events.append({"type": "env_sensor", "tid": tid, "metric": "temp_c", "value": env.temp_c})
             elif route in (3, 0x22, 0x42):
                 env.humidity_pct = dec
                 events.append({"type": "env_sensor", "tid": tid, "metric": "humidity_pct", "value": env.humidity_pct})
             elif route in (4, 0x23, 0x43):
-                # Firmware frame_5a_builder_dispatch L14441-14459 (LAB_0800f86a):
-                # lux packs attr[1] = val // 100, attr[2] = val % 100.
                 env.illuminance_lux = dec100
                 events.append({"type": "env_sensor", "tid": tid, "metric": "illuminance_lux", "value": env.illuminance_lux})
             elif route in (5, 0x24, 0x44):
@@ -1724,13 +2827,12 @@ class P9SStateStore:
                 env.co2 = dec100
                 events.append({"type": "env_sensor", "tid": tid, "metric": "co2", "value": env.co2})
             elif route in (7, 0x26, 0x46):
-                env.voc = attr[1] if (route == 7 and attr[2] == 0 and attr[1] > 0) else dec100
+                env.voc = dec100
                 events.append({"type": "env_sensor", "tid": tid, "metric": "voc", "value": env.voc})
             elif route == 8:
-                env.hcho = dec100
+                env.hcho = int(round(dec))
                 events.append({"type": "env_sensor", "tid": tid, "metric": "hcho", "value": env.hcho})
             elif route in (0x27, 0x47):
-                # Firmware LAB_0800f888 packs single-byte noise (dB) into attr[1] with attr[2] = 0.
                 env.noise_db = attr[1]
                 events.append({"type": "env_sensor", "tid": tid, "metric": "noise_db", "value": env.noise_db})
             elif route == 9:
@@ -1740,7 +2842,15 @@ class P9SStateStore:
 
         # 5. Central AC / VRF: family 0x15
         if sub_cmd in _STATE_SUBCMDS and family == FAM_AC and len(attr) >= 4:
-            valid_report = sub_cmd == 0x81 and valid_ac_report(route, attr[2], attr[3])
+            op, val = attr[2], attr[3]
+            known_ops = {
+                0x01, AC_OP_POWER, AC_OP_MODE, AC_OP_FAN, AC_OP_TARGET_TEMP,
+                AC_OP_REMOTE_TEMP, AC_OP_WIND_DIR, AC_OP_ROOM_TEMP, AC_OP_ROOM_TEMP_AVG,
+                0x70, 0x80, AC_OP_PANEL_LOCK, AC_OP_FAULT_STATUS, AC_OP_ERROR,
+            }
+            if op not in known_ops:
+                return events
+            valid_report = sub_cmd == 0x81 and valid_ac_report(route, op, val)
             if valid_report:
                 self.ac_session_routes.setdefault(tid, set()).add(route)
                 self.known_ac_routes.add((tid, route))
@@ -1748,7 +2858,9 @@ class P9SStateStore:
             zone = self.ac_zones.setdefault((tid, route), ClimateZoneState())
             if route not in term.ac_routes:
                 term.ac_routes.append(route)
-            op, val = attr[2], attr[3]
+            was_online = zone.online
+            if op != 0x01:
+                zone.online = True
             if op == 0x01:
                 zone.online = val != 0
             elif op == AC_OP_POWER:
@@ -1765,81 +2877,130 @@ class P9SStateStore:
                 zone.room_temp_c = float(val)
             elif op == AC_OP_PANEL_LOCK:
                 zone.panel_lock = val
+            elif op == 0x70:
+                zone.filter_status = val
+            elif op == 0x80:
+                zone.compressor_on = val != 0
+            elif op == AC_OP_FAULT_STATUS:
+                zone.fault_status = val != 0
             elif op == AC_OP_ERROR:
                 zone.error_code = f"{attr[1]:02X}{val:02X}"
-            else:
-                return events
             events.append({
                 "type": "ac_zone", "tid": tid, "route": route, "op": op, "val": val,
-                "is_new": is_new_route, "valid_report": valid_report,
+                "is_new": is_new_route, "valid_report": valid_report, "was_online": was_online,
             })
             return events
 
         # 6. Central floor heating: family 0x16 (op=0x04 wire polarity inverted: 0=ON, 1=OFF)
         if sub_cmd in _STATE_SUBCMDS and family == FAM_FLOOR_HEAT and len(attr) >= 4:
+            op = attr[1]
+            val16 = (attr[2] << 8) | attr[3]
+            known_ops = {
+                FLOOR_OP_POWER, FLOOR_OP_MODE, FLOOR_OP_TARGET_TEMP, FLOOR_OP_HEATING,
+                FLOOR_OP_ROOM_TEMP, FLOOR_OP_ONLINE, FLOOR_OP_PANEL_LOCK,
+                FLOOR_OP_ROOM_TEMP_AVG, FLOOR_OP_FAULT_STATUS, FLOOR_OP_FAULT_CODE,
+            }
             is_new_route = (tid, route) not in self.floor_zones
+            # Keep family/route discovery even if a legacy firmware uses an
+            # unrecognised op, but never mutate state for it.
             zone = self.floor_zones.setdefault((tid, route), ClimateZoneState())
             if route not in term.floor_routes:
                 term.floor_routes.append(route)
-            op = attr[1]
-            val16 = (attr[2] << 8) | attr[3]
-            if op == FLOOR_OP_POWER:
-                zone.power_on = (val16 & 0xFF) == 0
-            elif op == FLOOR_OP_MODE:
-                zone.mode = val16 & 0xFF
-            elif op == FLOOR_OP_TARGET_TEMP:
-                zone.target_temp_c = round(val16 / 10.0, 1) if val16 > 50 else float(val16)
-            elif op == FLOOR_OP_ROOM_TEMP:
-                zone.room_temp_c = round(val16 / 10.0, 1) if val16 > 50 else float(val16)
-            elif op == FLOOR_OP_VALVE:
-                zone.valve_on = (val16 & 0xFF) != 0
-            elif op == FLOOR_OP_PANEL_LOCK:
-                zone.panel_lock = val16 & 0xFF
-            else:
+            if op not in known_ops:
                 return events
+            was_online = zone.online
+            if op != FLOOR_OP_ONLINE:
+                zone.online = True
+            if op == FLOOR_OP_POWER:
+                # Application FloorHeatingFbk: 0001 is OFF, every other value is ON.
+                zone.power_on = val16 != 1
+            elif op == FLOOR_OP_MODE:
+                zone.mode = val16
+            elif op == FLOOR_OP_TARGET_TEMP:
+                zone.target_temp_c = _signed_10(val16)
+            elif op == FLOOR_OP_ROOM_TEMP:
+                zone.room_temp_c = _signed_10(val16)
+            elif op == FLOOR_OP_HEATING:
+                zone.valve_on = val16 != 0
+            elif op == FLOOR_OP_ONLINE:
+                zone.online = val16 != 0
+            elif op == FLOOR_OP_PANEL_LOCK:
+                zone.panel_lock = val16
+            elif op == FLOOR_OP_FAULT_STATUS:
+                zone.fault_status = val16 != 0
+            elif op == FLOOR_OP_FAULT_CODE:
+                zone.error_code = f"0x{val16:04X}"
             events.append(
-                {"type": "floor_zone", "tid": tid, "route": route, "op": op, "val": val16, "is_new": is_new_route}
+                {"type": "floor_zone", "tid": tid, "route": route, "op": op, "val": val16, "was_online": was_online, "is_new": is_new_route}
             )
             return events
 
         # 7. Central fresh air / ERV: family 0x17
         if sub_cmd in _STATE_SUBCMDS and family == FAM_FRESH_AIR and len(attr) >= 4:
+            op = attr[1]
+            val16 = (attr[2] << 8) | attr[3]
+            known_ops = {
+                FA_OP_ONLINE, FA_OP_POWER, FA_OP_MODE, FA_OP_SUPPLY_FAN,
+                FA_OP_EXHAUST_FAN, FA_OP_BYPASS, FA_OP_HUMIDITY, FA_OP_HUMIDITY_AVG,
+                FA_OP_OUTDOOR_HUMIDITY, FA_OP_OUTDOOR_HUMIDITY_AVG, FA_OP_TARGET_HUM,
+                FA_OP_PM25, FA_OP_VOC, FA_OP_INDOOR_TEMP, FA_OP_INDOOR_TEMP_AVG,
+                FA_OP_OUTDOOR_TEMP, FA_OP_OUTDOOR_TEMP_AVG, FA_OP_FILTER_STATUS,
+                FA_OP_FILTER_AUX_1, FA_OP_FILTER_AUX_2, FA_OP_ASSIST_WARM,
+                FA_OP_AREFACTION, FA_OP_PANEL_LOCK, FA_OP_FAULT_STATUS, FA_OP_FAULT_CODE,
+            }
+            if op not in known_ops:
+                return events
             is_new = (tid, route) not in self.fresh_airs
             fa = self.fresh_airs.setdefault((tid, route), FreshAirState())
             if route not in term.fresh_air_routes:
                 term.fresh_air_routes.append(route)
-            op = attr[1]
-            val16 = (attr[2] << 8) | attr[3]
-            val8 = val16 & 0xFF
-            if op == 0x01:
-                fa.online = val8 != 0
+            was_online = fa.online
+            if op != FA_OP_ONLINE:
+                fa.online = True
+            if op == FA_OP_ONLINE:
+                fa.online = val16 != 0
             elif op == FA_OP_POWER:
-                fa.power_on = val8 != 0
+                fa.power_on = val16 != 0
             elif op == FA_OP_MODE:
-                fa.mode = val8
-            elif op == FA_OP_FAN:
-                fa.fan_speed = val8
+                fa.mode = -1 if val16 == 21 else val16
+            elif op == FA_OP_SUPPLY_FAN:
+                fa.fan_speed = val16
+            elif op == FA_OP_EXHAUST_FAN:
+                fa.exhaust_fan_speed = val16
             elif op == FA_OP_BYPASS:
-                fa.bypass = val8
-            elif op == FA_OP_AUX_HEAT:
-                fa.aux_heat = val8 != 0
+                fa.bypass = val16
+            elif op == FA_OP_HUMIDITY:
+                fa.humidity_pct = round(val16 / 10.0, 1)
+            elif op == FA_OP_OUTDOOR_HUMIDITY:
+                fa.outdoor_humidity_pct = round(val16 / 10.0, 1)
             elif op == FA_OP_TARGET_HUM:
-                fa.target_hum = val8
-            elif op == FA_OP_TARGET_TEMP:
-                fa.target_temp_c = round(val16 / 10.0, 1) if val16 > 50 else float(val16)
+                fa.target_hum = val16
             elif op == FA_OP_PM25:
                 fa.pm25 = val16
-            elif op == FA_OP_CO2:
-                fa.co2 = val16
-            elif op == FA_OP_ROOM_TEMP:
-                fa.room_temp_c = round(val16 / 10.0, 1) if val16 > 50 else float(val16)
-            elif op == FA_OP_HUMIDITY:
-                fa.humidity_pct = val8
+            elif op == FA_OP_VOC:
+                fa.voc = val16
+            elif op == FA_OP_INDOOR_TEMP:
+                fa.room_temp_c = _signed_10(val16)
+            elif op == FA_OP_OUTDOOR_TEMP:
+                fa.outdoor_temp_c = _signed_10(val16)
+            elif op == FA_OP_FILTER_STATUS:
+                fa.filter_status = val16
+            elif op == FA_OP_FILTER_AUX_1:
+                fa.filter_aux_1 = val16
+            elif op == FA_OP_FILTER_AUX_2:
+                fa.filter_aux_2 = val16
+            elif op == FA_OP_ASSIST_WARM:
+                fa.assist_warm = val16 != 0
+                fa.aux_heat = fa.assist_warm
+            elif op == FA_OP_AREFACTION:
+                fa.arefaction = val16 != 0
             elif op == FA_OP_PANEL_LOCK:
-                fa.panel_lock = val8
-            else:
-                return events
-            events.append({"type": "fresh_air", "tid": tid, "route": route, "op": op, "val": val16, "is_new": is_new})
+                fa.panel_lock = val16
+            elif op == FA_OP_FAULT_STATUS:
+                fa.fault_status = val16 != 0
+            elif op == FA_OP_FAULT_CODE:
+                fa.fault_code = (attr[2] << 8) | attr[3]
+            events.append({"type": "fresh_air", "tid": tid, "route": route, "op": op, "val": val16, "was_online": was_online, "is_new": is_new})
             return events
 
         # 8. Background music: family 0x18 (scalar + variable-length track title L14494)
@@ -1847,107 +3008,201 @@ class P9SStateStore:
             if not 1 <= route <= 64:
                 return events
             title = decode_music_track_title(attr)
-            if attr[2] in (0x40, MUS_OP_TITLE) and title is None:
+            op = attr[2]
+            title_ops = (0x40, MUS_OP_TITLE)
+            if op in title_ops and title is None:
+                return events
+            known_ops = {
+                MUS_OP_ONLINE, MUS_OP_POWER, MUS_OP_SOURCE, MUS_OP_VOLUME,
+                MUS_OP_REMOTE, MUS_OP_TREBLE, MUS_OP_BASS, MUS_OP_TCON,
+                MUS_OP_EFFECT, MUS_OP_MUTE, MUS_OP_PLAY_STATE, MUS_OP_TRACK,
+                MUS_OP_PLAY_MODE, MUS_OP_LINKAGE, *title_ops,
+            }
+            if op not in known_ops:
                 return events
             is_new = (tid, route) not in self.music_zones
             mu = self.music_zones.setdefault((tid, route), MusicZoneState())
             if route not in term.music_routes:
                 term.music_routes.append(route)
-            op, val = attr[2], attr[3]
+            val = attr[3]
             if title is not None:
                 mu.track_title = title
-            else:
-                if op == MUS_OP_POWER:
-                    mu.power_on = val != 0
-                elif op == MUS_OP_SOURCE:
-                    mu.source = val
-                elif op == MUS_OP_VOLUME:
-                    mu.volume = min(100, val)
-                elif op == MUS_OP_PLAY_MODE:
-                    mu.play_mode = val
-                elif op == MUS_OP_MUTE:
-                    mu.muted = val != 0
-                elif op == MUS_OP_TREBLE:
-                    mu.treble = val
-                elif op == MUS_OP_BASS:
-                    mu.bass = val
-                elif op == MUS_OP_EFFECT:
-                    mu.effect = val
-                elif op == MUS_OP_PLAY_STATE and val in (0, 1, 2):
-                    mu.playback_state = val
+            elif op == MUS_OP_ONLINE:
+                mu.online = val != 0
+            elif op == MUS_OP_POWER:
+                mu.power_on = val != 0
+            elif op == MUS_OP_SOURCE:
+                mu.source = val
+            elif op == MUS_OP_VOLUME:
+                # Application stores the raw byte; HA scales to 0..100 at display time.
+                mu.volume = val
+            elif op == MUS_OP_TREBLE:
+                mu.treble = val
+            elif op == MUS_OP_BASS:
+                mu.bass = val
+            elif op == MUS_OP_EFFECT:
+                mu.effect = val
+            elif op == MUS_OP_MUTE:
+                mu.muted = val != 0
+            elif op == MUS_OP_PLAY_STATE and val in (0, 1, 2):
+                mu.playback_state = val
+            elif op == MUS_OP_PLAY_MODE:
+                mu.play_mode = val
+            elif op == MUS_OP_LINKAGE:
+                mu.linkage_state = val
+            # 0x31/0x35/0x51 are one-shot controls without persistent state in AudioMusicFbk.
             events.append({"type": "music", "tid": tid, "route": route, "op": op, "val": val, "is_new": is_new})
             return events
 
         # 9. RGBW color light: family 0x19 (FUN_080258d4 + frame_5a_builder_dispatch L14558)
         if sub_cmd in _STATE_SUBCMDS and family == FAM_RGBW and len(attr) >= 4:
+            op = attr[0]
+            known_ops = {RGBW_OP_RGB, 0x10, RGBW_OP_TWO_BYTE, RGBW_OP_CCT, RGBW_OP_BRIGHTNESS, RGBW_OP_MODE}
+            if op not in known_ops:
+                return events
             is_new = (tid, route) not in self.rgbws
             rg = self.rgbws.setdefault((tid, route), RGBWState())
             if route not in term.rgbw_routes:
                 term.rgbw_routes.append(route)
-            op = attr[0]
             val = attr[3]
-            if op == RGBW_OP_RGB:
+            if op in (RGBW_OP_RGB, 0x10):
                 rg.r, rg.g, rg.b = attr[1], attr[2], attr[3]
-                rg.on = (rg.r > 0 or rg.g > 0 or rg.b > 0 or bool(rg.brightness))
+                # Application: V:r:g:b; all-zero RGB is OFF regardless of cached brightness.
+                rg.on = any((rg.r, rg.g, rg.b))
             elif op in (RGBW_OP_TWO_BYTE, RGBW_OP_CCT):
                 val = (attr[2] << 8) | attr[3]
                 rg.cct_kelvin = val
             elif op == RGBW_OP_BRIGHTNESS:
-                rg.brightness = 100 if val == 0xFF else min(100, val)
-                rg.on = rg.brightness > 0
+                if val in (0x00, 0xFF):
+                    rg.on = False
+                    rg.brightness = 0
+                    val = 0
+                else:
+                    rg.brightness = min(100, val)
+                    rg.on = rg.brightness > 0
+                    if rg.brightness > 0:
+                        rg.last_nonzero_pct = rg.brightness
+                    val = rg.brightness
             elif op == RGBW_OP_MODE:
                 rg.mode = val
+                if val != 0:
+                    rg.on = True
             events.append({"type": "rgbw", "tid": tid, "route": route, "op": op, "val": val, "is_new": is_new})
             return events
 
-        # 10. Motorized curtains / blinds: family 0x21 & 0x22
-        if sub_cmd in _STATE_SUBCMDS and family in (FAM_CURTAIN, FAM_CURTAIN_GRP) and len(attr) >= 4:
+        # 10. Motorized curtains / blinds: family 0x21
+        if sub_cmd in _STATE_SUBCMDS and family == FAM_CURTAIN and len(attr) >= 4:
+            op, val = attr[2], attr[3]
+            known_ops = {
+                CURTAIN_OP_LEGACY, CURTAIN_OP_POSITION, CURTAIN_OP_TILT, 0x01,
+                CURTAIN_OP_LIGHT, CURTAIN_OP_DRY, CURTAIN_OP_AIR_DRY,
+                CURTAIN_OP_DISINFECT, CURTAIN_OP_ANION,
+            }
+            if op not in known_ops:
+                return events
             is_new_route = (tid, route) not in self.curtains
             curtain = self.curtains.setdefault((tid, route), CurtainState())
             if route not in term.curtain_routes:
                 term.curtain_routes.append(route)
-            op, val = attr[2], attr[3]
-            if op == CURTAIN_OP_POSITION:
+            if op == CURTAIN_OP_LEGACY:
+                curtain.legacy_state = val
+                curtain.moving = val in (1, 2) and sub_cmd == 0x11
+                if val in (1, 2) and sub_cmd == 0x81:
+                    curtain.position = 100 if val == 1 else 0
+            elif op == CURTAIN_OP_POSITION:
                 curtain.raw_action = val
                 if val <= 100:
                     curtain.position = val
                     curtain.moving = False
                 elif val == CURTAIN_VAL_STOP:
                     curtain.moving = False
-                elif val == CURTAIN_VAL_OPEN:
+                elif val in (CURTAIN_VAL_OPEN, CURTAIN_VAL_CLOSE):
+                    curtain.moving = sub_cmd == 0x11
                     if sub_cmd == 0x81:
-                        curtain.position = 100
-                        curtain.moving = False
-                    else:
-                        curtain.moving = True
-                elif val == CURTAIN_VAL_CLOSE:
-                    if sub_cmd == 0x81:
-                        curtain.position = 0
-                        curtain.moving = False
-                    else:
-                        curtain.moving = True
+                        curtain.position = 100 if val == CURTAIN_VAL_OPEN else 0
             elif op == CURTAIN_OP_TILT:
                 curtain.tilt = val
             elif op == 0x01:
                 curtain.online = val != 0
-            else:
-                return events
+            elif op in (CURTAIN_OP_LIGHT, CURTAIN_OP_DRY, CURTAIN_OP_AIR_DRY,
+                        CURTAIN_OP_DISINFECT, CURTAIN_OP_ANION):
+                curtain.auxiliary[op] = val
             events.append({"type": "curtain", "tid": tid, "route": route, "op": op, "val": val, "is_new": is_new_route})
             return events
 
+        # 10b. Traditional wired electric lock: family 0x22 (Application ElectricLockFbk).
+        # Never create a curtain entity for this family.
+        if sub_cmd in _STATE_SUBCMDS and family == FAM_LEGACY_LOCK and len(attr) >= 4:
+            op, val = attr[2], attr[3]
+            if op not in (LOCK_OP_ONLINE, LOCK_OP_POWER, LOCK_OP_EVENT, LOCK_OP_ERROR):
+                return events
+            is_new = (tid, route) not in self.legacy_locks
+            lock = self.legacy_locks.setdefault((tid, route), LegacyLockState())
+            if op != LOCK_OP_ONLINE:
+                lock.online = True
+            if op == LOCK_OP_ONLINE:
+                lock.online = val != 0
+            elif op == LOCK_OP_POWER:
+                # ElectricLockFbk: 00 -> FStateVal 0 (locked), non-zero -> unlocked.
+                lock.locked = val == 0
+            elif op == LOCK_OP_EVENT:
+                lock.event = val
+                if val == 0x04:  # vibration alarm
+                    lock.alarm = True
+                    if sub_cmd == 0x81:
+                        events.append({"type": "security_event", "tid": tid, "route": route,
+                                       "event": "lock_vibration", "family": family})
+            elif op == LOCK_OP_ERROR:
+                lock.error_code = val
+            events.append({"type": "legacy_lock", "tid": tid, "route": route, "op": op, "val": val, "is_new": is_new})
+            return events
+
         # 11. Security / binary sensor zones: family 0x31
-        if sub_cmd in _STATE_SUBCMDS and family == FAM_SECURITY and len(attr) >= 4:
+        if sub_cmd in _STATE_SUBCMDS and family == FAM_SECURITY:
+            if retain != 0 or not 1 <= route <= 64 or len(attr) != 4 or attr[:2] != b"\x00\x00":
+                return events
+            op, val = attr[2], attr[3]
+            if not _valid_security_value(op, val):
+                return events
             is_new = (tid, route) not in self.security_zones
             sec = self.security_zones.setdefault((tid, route), SecurityZoneState())
             if route not in term.security_zones:
                 term.security_zones.append(route)
-            op, val = attr[2], attr[3]
-            if op == SEC_OP_ARM:
-                sec.armed = val != 0
+            if op in (SEC_OP_ALARM, SEC_OP_STATE, SEC_OP_DOOR_EVENT):
+                sec.update_trigger(op, val)
             elif op == SEC_OP_BATTERY:
-                sec.battery_pct = min(100, val)
-            else:
-                sec.triggered = val != 0
+                # TriggerSensorFbk: FE = low battery, FF = recovered,
+                # other values are the battery percentage.
+                if val == 0xFE:
+                    sec.battery_low = True
+                elif val == 0xFF:
+                    sec.battery_low = False
+                else:
+                    # A percentage alone must not cancel a latched FE notification.
+                    if sec.battery_low is None:
+                        sec.battery_low = False
+                    sec.battery_pct = val
+            elif op == SEC_OP_ARM:
+                sec.armed = bool(val)
+            elif op == SEC_OP_TX_BATTERY_FAULT:
+                sec.transmitter_battery_fault = bool(val)
+            elif op == SEC_OP_TAMPER:
+                # SecurityCommand 50/02 is a transmitter restart, not tamper.
+                if val in (0, 1):
+                    sec.tamper = bool(val)
+            elif op == SEC_OP_RSSI:
+                # FF/FE/FD are special Application signal states; keep raw value.
+                sec.rssi_raw = val
+                sec.rssi = val if val < 0xFD else None
+            if sub_cmd == 0x81:
+                event = {
+                    (SEC_OP_ALARM, 1): "alarm", (SEC_OP_DOOR_EVENT, 2): "open_timeout",
+                    (SEC_OP_BATTERY, 0xFE): "battery_low", (SEC_OP_TAMPER, 1): "tamper",
+                    (SEC_OP_TAMPER, 2): "transmitter_restart",
+                }.get((op, val))
+                if event:
+                    events.append({"type": "security_event", "tid": tid, "route": route,
+                                   "event": event, "family": family})
             events.append({"type": "security", "tid": tid, "route": route, "op": op, "val": val, "is_new": is_new})
             return events
 
@@ -1970,37 +3225,16 @@ class P9SStateStore:
         # 11c. K8pro panel display, climate-binding & lighting echo: sub_cmd=0x1F, family=0x62
         if sub_cmd == 0x1F and family == FAM_PANEL_SYNC and len(attr) >= 5:
             op = attr[0]
-            if op == PANEL_OP_CLIMATE_BIND and len(attr) >= 12:
-                bound = attr[1] != 0x02
-                climate_type = attr[2]
-                target_tid = attr[3:11].hex().upper()
-                zone_route = attr[11]
-                if climate_type in PANEL_CLIMATE_TYPE_MAP:
-                    cb = PanelClimateBinding(
-                        panel_tid=tid,
-                        climate_type=climate_type,
-                        bound=bound,
-                        target_tid=target_tid,
-                        route=zone_route,
-                        updated_at=datetime.now().isoformat(timespec="seconds"),
-                    )
-                    if bound:
-                        self.panel_climate_bindings[(tid, climate_type)] = cb
-                    else:
-                        self.panel_climate_bindings.pop((tid, climate_type), None)
-                    events.append(
-                        {
-                            "type": "panel_climate_bind",
-                            "tid": tid,
-                            "route": climate_type,
-                            "op": op,
-                            "climate_type": climate_type,
-                            "bound": bound,
-                            "target_tid": target_tid,
-                            "zone_route": zone_route,
-                            "val": (1 if bound else 0) | (zone_route << 8),
-                        }
-                    )
+            if op == PANEL_OP_CLIMATE_BIND:
+                # Only the client knows whether this echo matches a pending
+                # write. A delayed or unrelated reply must never retarget HA.
+                if (len(attr) >= 12 and attr[1] in (1, 2)
+                        and attr[2] in PANEL_CLIMATE_TYPE_MAP):
+                    events.append({
+                        "type": "panel_climate_bind", "tid": tid, "route": route,
+                        "op": op, "climate_type": attr[2], "bound": attr[1] == 1,
+                        "target_tid": attr[3:11].hex().upper(), "zone_route": attr[11],
+                    })
                 return events
             if op == PANEL_OP_SHOW_ITEM and attr[1] in (1, 2):
                 enabled = attr[1] == 1
@@ -2064,8 +3298,63 @@ class P9SStateStore:
                 return events
             return events
 
-        # 12. Universal raw fallback for any other family (0x41/0x51/0x62/0x71/future)
-        if sub_cmd in _STATE_SUBCMDS:
+        # 11d. KSwitch panel operation / query (family 0x62)
+        # Application: CommType 0x81 = KSwitchFbk (panel action), 0x20 = KSwitchSearchFbk
+        # (panel state query). ResVal[0] is the panel key code; action value is ResVal[3].
+        if family == FAM_PANEL_SYNC and sub_cmd == 0x81 and len(attr) >= 4:
+            events.append(
+                {
+                    "type": "kswitch_action",
+                    "tid": tid,
+                    "route": route,
+                    "op": attr[0],
+                    "val": attr[3],
+                }
+            )
+            return events
+
+        if family == FAM_PANEL_SYNC and sub_cmd == 0x20 and len(attr) >= 1:
+            if attr[0] == 0x40 and (retain or len(attr) != 4 or not 1 <= route <= 64):
+                return events
+            events.append(
+                {
+                    "type": "kswitch_query",
+                    "tid": tid,
+                    "route": route,
+                    "key": attr[0],
+                }
+            )
+            return events
+
+        # 11e. Infrared / wireless execute-learn feedback (family 0x41 / 0x51)
+        # Application InfraredFbk / WirelessFbk: ResVal[2] == 1 -> FStateVal=1.
+        if sub_cmd in _STATE_SUBCMDS and family in (FAM_KEYPAD_10, FAM_KEYPAD_15) and len(attr) >= 3:
+            now_iso = datetime.now().isoformat(timespec="seconds")
+            ok = attr[2] == 1
+            self.remote_controls[(tid, family, route)] = RemoteControlState(
+                family=family,
+                route=route,
+                last_ok=ok,
+                last_ts=now_iso,
+            )
+            events.append(
+                {
+                    "type": "remote_feedback",
+                    "tid": tid,
+                    "family": family,
+                    "route": route,
+                    "ok": ok,
+                    "val": attr[2],
+                }
+            )
+            return events
+
+        # 12. Universal raw fallback for any other family (0x41/0x51/0x62/0x71/future).
+        # Keep 0x1F config ACKs observable even when a family has no dedicated model.
+        if sub_cmd in _STATE_SUBCMDS or (
+            sub_cmd == 0x1F
+            and family in (FAM_DIMMER, FAM_CURTAIN, FAM_SECURITY, FAM_ENV_SENSOR, FAM_METER)
+        ):
             raw_dev = self.raw_devices.setdefault((tid, family, route), RawDeviceState(family=family, route=route))
             raw_dev.last_attr = bytes(attr)
             events.append(

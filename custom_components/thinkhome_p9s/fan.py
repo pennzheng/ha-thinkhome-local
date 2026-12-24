@@ -70,18 +70,23 @@ class ThinkHomeFreshAir(ThinkHomeEntity, FanEntity):
     """Central Fresh Air / ERV zone (P9X-XF, family 0x17)."""
 
     _attr_preset_modes = list(FA_MODE_MAP.values())
-    _attr_speed_count = 4  # low=25%, medium=50%, high=75%, boost=100%
+    _attr_speed_count = 3  # low=33%, medium=66%, high=100%
     _attr_supported_features = (
         FanEntityFeature.SET_SPEED
         | FanEntityFeature.PRESET_MODE
-        | FanEntityFeature.TURN_ON
-        | FanEntityFeature.TURN_OFF
+        | getattr(FanEntityFeature, "TURN_ON", 0)
+        | getattr(FanEntityFeature, "TURN_OFF", 0)
     )
 
     def __init__(self, runtime: ThinkHomeRuntime, tid: str, route: int) -> None:
         super().__init__(runtime, tid, f"fa_route_{route}")
         self._route = route
         self._attr_name = f"中央新风 #{route}"
+
+    @property
+    def available(self) -> bool:
+        state = self._fa()
+        return super().available and state is not None and state.online is not False
 
     def _fa(self) -> FreshAirState | None:
         return self._client.state.fresh_airs.get((self._tid, self._route))
@@ -104,14 +109,15 @@ class ThinkHomeFreshAir(ThinkHomeEntity, FanEntity):
             return 0
         if fa.fan_speed is None:
             return None
-        return {0: 50, 1: 25, 2: 50, 3: 75, 4: 100}.get(fa.fan_speed, 50)
+        # Application/Translator: 1=high, 2=medium, 3=low, 4=stop, 5=auto.
+        return {1: 100, 2: 66, 3: 33, 4: 0, 5: 100}.get(fa.fan_speed, None)
 
     @property
     def preset_mode(self) -> str | None:
         fa = self._fa()
         if fa is None or fa.mode is None:
             return None
-        return FA_MODE_MAP.get(fa.mode, "auto")
+        return FA_MODE_MAP.get(fa.mode)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -121,14 +127,24 @@ class ThinkHomeFreshAir(ThinkHomeEntity, FanEntity):
             "route": self._route,
             "write_allowed": self._runtime.write_allowed,
             "fan_level": FA_FAN_MAP.get(fa.fan_speed, None) if fa and fa.fan_speed is not None else None,
+            "raw_fan_speed": fa.fan_speed if fa else None,
+            "exhaust_fan_speed": fa.exhaust_fan_speed if fa else None,
+            "exhaust_fan_level": FA_FAN_MAP.get(fa.exhaust_fan_speed) if fa and fa.exhaust_fan_speed is not None else None,
             "bypass": fa.bypass if fa else None,
             "aux_heat": fa.aux_heat if fa else None,
+            "assist_warm": fa.assist_warm if fa else None,
+            "arefaction": fa.arefaction if fa else None,
             "target_temp_c": fa.target_temp_c if fa else None,
             "target_hum": fa.target_hum if fa else None,
             "pm25": fa.pm25 if fa else None,
-            "co2": fa.co2 if fa else None,
+            "voc": fa.voc if fa else None,
             "room_temp_c": fa.room_temp_c if fa else None,
+            "outdoor_temp_c": fa.outdoor_temp_c if fa else None,
             "humidity_pct": fa.humidity_pct if fa else None,
+            "outdoor_humidity_pct": fa.outdoor_humidity_pct if fa else None,
+            "filter_status": fa.filter_status if fa else None,
+            "fault_status": fa.fault_status if fa else None,
+            "fault_code": fa.fault_code if fa else None,
             "panel_lock": fa.panel_lock if fa else None,
         }
 
@@ -161,7 +177,8 @@ class ThinkHomeFreshAir(ThinkHomeEntity, FanEntity):
             if percentage <= 0:
                 await self._client.async_set_fresh_air(self._tid, self._route, FA_OP_POWER, 0, wait_ack=False)
                 return
-            level = 1 if percentage <= 25 else 2 if percentage <= 50 else 3 if percentage <= 75 else 4
+            # 1=high, 2=medium, 3=low. 100% must select high, never stop (4).
+            level = 3 if percentage <= 33 else 2 if percentage <= 66 else 1
             await self._client.async_set_fresh_air(self._tid, self._route, FA_OP_FAN, level, wait_ack=False)
         except ConnectionError as err:
             raise HomeAssistantError(f"设定 {self._attr_name} 风速失败：{err}") from err

@@ -35,7 +35,7 @@ from .const import (
     PANEL_OP_IND_COLOR,
 )
 from .entity import ThinkHomeEntity
-from .protocol import DimmerState, RGBWState, panel_rgb_8to7
+from .protocol import DIM_GROUP_MAX_KELVIN, DIM_GROUP_MIN_KELVIN, DimmerState, RGBWState, panel_rgb_8to7
 
 
 class DynamicLightManager:
@@ -49,6 +49,7 @@ class DynamicLightManager:
         self._runtime = runtime
         self._async_add_entities = async_add_entities
         self._created: set[tuple[str, int]] = set()
+        self._group_created: set[tuple[str, int]] = set()
         self._dimmer_created: set[tuple[str, int]] = set()
         self._rgbw_created: set[tuple[str, int]] = set()
         self._panel_lights_created = False
@@ -103,6 +104,11 @@ class DynamicLightManager:
                     term is not None and term.hw_type in DIMMER_HW_TYPES and term.hw_type != HW_TYPE_P4DC
                 )
                 new_entities.append(ThinkHomeDimmerLight(self._runtime, tid, ch, supports_cct=supports_cct))
+
+        for key, group in st.dimmer_groups.items():
+            if group.confirmed and key not in self._group_created:
+                self._group_created.add(key)
+                new_entities.append(ThinkHomeDimmerGroupLight(self._runtime, *key))
 
         # Live-reported 0x19 RGBW lights
         for tid, rt in list(st.rgbws.keys()):
@@ -170,6 +176,10 @@ class ThinkHomeLight(ThinkHomeEntity, LightEntity):
         self._attr_name = f"灯控 CH{channel}"
 
     @property
+    def available(self) -> bool:
+        return super().available and (self._tid, self._channel) not in self._client.state.offline_relays
+
+    @property
     def is_on(self) -> bool | None:
         return self._client.state.switches.get((self._tid, self._channel))
 
@@ -202,6 +212,68 @@ class ThinkHomeLight(ThinkHomeEntity, LightEntity):
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         await self._async_set_state(False)
+
+
+class ThinkHomeDimmerGroupLight(ThinkHomeEntity, LightEntity):
+    """Native 0x12 groups address a group ID, never the individual channel."""
+
+    _attr_min_color_temp_kelvin = DIM_GROUP_MIN_KELVIN
+    _attr_max_color_temp_kelvin = DIM_GROUP_MAX_KELVIN
+
+    def __init__(self, runtime: ThinkHomeRuntime, tid: str, group: int) -> None:
+        super().__init__(runtime, tid, f"dim_group_{group}")
+        self._group_id = group
+        self._group = self._client.state.dimmer_groups[tid, group]
+        self._attr_name = f"调光组 #{group}"
+
+    @property
+    def is_on(self) -> bool | None:
+        return self._group.on
+
+    @property
+    def brightness(self) -> int | None:
+        pct = self._group.brightness
+        return round(pct * 255 / 100) if pct is not None else None
+
+    @property
+    def color_temp_kelvin(self) -> int | None:
+        return self._group.cct_kelvin
+
+    @property
+    def color_mode(self) -> ColorMode:
+        return ColorMode.COLOR_TEMP if self.color_temp_kelvin is not None else ColorMode.BRIGHTNESS
+
+    @property
+    def supported_color_modes(self) -> set[ColorMode]:
+        return {self.color_mode}
+
+    async def _send(self, kind: str, value: int) -> None:
+        if not self._runtime.write_allowed:
+            raise HomeAssistantError("当前处于全局只读模式，无法控制调光组。")
+        try:
+            await self._client.async_set_dimmer_group(self._tid, self._group_id, kind, value, wait_ack=False)
+        except (OSError, ValueError) as err:
+            raise HomeAssistantError(f"控制 {self._attr_name} 失败：{err}") from err
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        brightness = kwargs.get(ATTR_BRIGHTNESS)
+        cct = kwargs.get(ATTR_COLOR_TEMP_KELVIN)
+        if brightness == 0:
+            await self.async_turn_off()
+            return
+        if cct is not None and (
+            self.color_temp_kelvin is None or not DIM_GROUP_MIN_KELVIN <= cct <= DIM_GROUP_MAX_KELVIN
+        ):
+            raise HomeAssistantError("调光组未回报有效色温或指定色温超出范围。")
+        if brightness is not None:
+            await self._send("brightness", max(1, min(100, round(brightness * 100 / 255))))
+        elif cct is None or not self.is_on:
+            await self._send("brightness", self._group.last_nonzero_pct or 20)
+        if cct is not None:
+            await self._send("cct", int(cct))
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self._send("brightness", 0xFF)
 
 
 class ThinkHomeDimmerLight(ThinkHomeEntity, LightEntity):
@@ -353,10 +425,15 @@ class ThinkHomeRGBWLight(ThinkHomeEntity, LightEntity):
             if cct is not None:
                 await self._client.async_set_rgbw_cct(self._tid, self._route, int(cct))
             if bri_255 is not None:
-                pct = max(1, min(100, int(round(float(bri_255) * 100 / 255))))
+                pct = max(0, min(100, int(round(float(bri_255) * 100 / 255))))
                 await self._client.async_set_rgbw_brightness(self._tid, self._route, pct)
             elif rgb is None and cct is None:
-                await self._client.async_set_rgbw_brightness(self._tid, self._route, 0xFF)
+                # Application treats 03 00 00 FF as OFF; never send it to turn on.
+                rg = self._rgbw()
+                pct = (rg.last_nonzero_pct if rg and rg.last_nonzero_pct else None) or (
+                    100 if rg is None or rg.brightness in (None, 0) else rg.brightness
+                )
+                await self._client.async_set_rgbw_brightness(self._tid, self._route, pct)
         except ConnectionError as err:
             raise HomeAssistantError(f"控制 {self._attr_name} 失败：{err}") from err
 

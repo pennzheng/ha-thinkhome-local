@@ -25,6 +25,7 @@ from homeassistant.helpers.restore_state import RestoreEntity
 
 from . import ThinkHomeRuntime, get_runtime
 from .const import (
+    FAM_CURTAIN,
     CURTAIN_VAL_CLOSE,
     CURTAIN_VAL_OPEN,
     CURTAIN_VAL_STOP,
@@ -165,6 +166,10 @@ class ThinkHomeCurtain(ThinkHomeEntity, RestoreEntity, CoverEntity):
             "write_allowed": self._runtime.write_allowed,
             "tilt": c.tilt if c else None,
             "raw_action": c.raw_action if c else None,
+            "legacy_state": c.legacy_state if c else None,
+            "auxiliary": dict(c.auxiliary) if c else {},
+            "settings": dict(self._client.state.resource_settings.get((self._tid, FAM_CURTAIN, self._route), {})),
+            "online": c.online if c else None,
         }
 
     async def async_open_cover(self, **kwargs: Any) -> None:

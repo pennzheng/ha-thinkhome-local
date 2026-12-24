@@ -2,15 +2,15 @@
   "config": {
     "step": {
       "user": {
-        "title": "添加 ThinkHome P9S 本地网关",
-        "description": "纯局域网直连，无需导出 App 沙盒、无需厂商云端、无需静态 IP。添加后直接从 P9S 实时动态获取全屋设备，不固化设备清单。",
+        "title": "添加 ThinkHome 本地网关",
+        "description": "纯局域网直连，无需导出 App 沙盒、无需厂商云端、无需静态 IP。添加后直接从网关实时动态获取全屋设备，不固化设备清单。",
         "menu_options": {
-          "scan_lan": "自动扫描局域网 P9S 网关（推荐）",
-          "manual": "手动输入 P9S 局域网 IP"
+          "scan_lan": "自动扫描局域网内的网关（推荐）",
+          "manual": "手动输入网关的局域网 IP"
         }
       },
       "scan_lan": {
-        "title": "自动扫描局域网 P9S",
+        "title": "自动扫描局域网内的网关",
         "description": "结合 UDP 1011 被动监听与多轮 TCP 3030 握手自动定位网关；添加完成后，后台约 30 秒内自动把全屋所有设备实时同步到 HA。",
         "data": {
           "subnet": "局域网 /24 网段前缀（如 192.168.0）",
@@ -18,38 +18,38 @@
         }
       },
       "select_gateway": {
-        "title": "选择 ThinkHome P9S 网关",
-        "description": "局域网内发现多台 ThinkHome P9S，请选择要添加的一台。",
+        "title": "选择 ThinkHome 网关",
+        "description": "局域网内发现多台 ThinkHome 网关，请选择要添加的一台。",
         "data": {
-          "host": "已发现的 P9S 网关"
+          "host": "已发现的网关"
         }
       },
       "manual": {
-        "title": "手动连接 ThinkHome P9S",
-        "description": "输入 P9S 局域网 IP（约 2 秒完成握手）。添加后集成会实时从 P9S 动态获取全屋所有灯光、断路器、环境面板、空调、地暖与电动窗帘，无需等待。",
+        "title": "手动连接 ThinkHome 网关",
+        "description": "输入网关的局域网 IP（约 2 秒完成握手）。添加后集成会实时从网关动态获取全屋所有灯光、断路器、环境面板、空调、地暖与电动窗帘，无需等待。",
         "data": {
-          "host": "P9S 局域网 IP",
+          "host": "网关的局域网 IP",
           "port": "TCP 端口"
         }
       }
     },
     "error": {
-      "no_gateways_found": "当前网段未扫到 ThinkHome P9S，请确认网段前缀（如 192.168.0 或 192.168.1）或改用手动输入 IP。",
-      "cannot_connect": "无法连接 P9S 或 CMD 0x02/0x03 握手失败。提示：USR-WIFI232 存在约 20 秒空闲重启窗口，可稍等片刻重试。",
-      "unknown": "探测 ThinkHome P9S 时发生未知错误。"
+      "no_gateways_found": "当前网段未扫到 ThinkHome 网关，请确认网段前缀（如 192.168.0 或 192.168.1）或改用手动输入 IP。",
+      "cannot_connect": "无法连接网关或 CMD 0x02/0x03 握手失败。提示：USR-WIFI232 存在约 20 秒空闲重启窗口，可稍等片刻重试。",
+      "unknown": "探测 ThinkHome 网关时发生未知错误。"
     },
     "abort": {
-      "already_configured": "该 ThinkHome P9S 网关已添加（已自动刷新其最新 IP）。"
+      "already_configured": "该 ThinkHome 网关已添加（已自动刷新其最新 IP）。"
     }
   },
   "options": {
     "step": {
       "init": {
-        "title": "ThinkHome P9S 运行选项",
-        "description": "所有动态发现的灯光（P8C）、断路器（P9C）、中央空调（P9X-KT）、地暖（P9X-DN）与电动窗帘（P9X-CL）默认均可直接控制；每次连上 P9S 都会自动从总线实时同步全部设备，也可在此手动触发重扫。",
+        "title": "ThinkHome Local 运行选项",
+        "description": "所有动态发现的灯光（P8C）、断路器（P9C）、中央空调（P9X-KT）、地暖（P9X-DN）与电动窗帘（P9X-CL）默认均可直接控制；每次连上网关都会自动从总线实时同步全部设备，也可在此手动触发重扫。",
         "data": {
           "read_only": "全局只读观测模式（开启后禁止所有设备控制写入）",
-          "rescan_now": "立即触发一次 P9S 全总线实时重扫",
+          "rescan_now": "立即重新扫描整个总线",
           "ac_scan_once": "空调分区延长扫描（仅一次，重连此网关并扫描 90 秒，不对码）"
         }
       }

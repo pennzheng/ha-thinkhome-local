@@ -108,29 +108,6 @@ trigger_keypad_scene:
           max: 255
           mode: box
 
-set_security_arm:
-  name: 安防防区布撤防配置 (0x31 sel=0x0F)
-  description: 通过固件实锤的 sel=0x0F (24 字节 DATA) 通道配置安防防区。
-  fields:
-    tid:
-      name: 终端 TID
-      required: true
-      selector:
-        text:
-    zone:
-      name: 防区号
-      default: 1
-      selector:
-        number:
-          min: 1
-          max: 64
-          mode: box
-    armed:
-      name: 是否布防
-      required: true
-      selector:
-        boolean:
-
 query_device:
   name: 主动查询静默从机状态
   description: 发送只读查询帧（0x21 窗帘 op=0x90 探针，或 0x22/0x39/0x62 sel=0x20 主动查询）。
@@ -141,7 +118,7 @@ query_device:
       selector:
         text:
     family:
-      name: 协议族 (33=0x21窗帘, 34=0x22窗帘组, 57=0x39电参, 98=0x62面板)
+      name: 协议族 (33=0x21窗帘, 34=0x22传统电锁, 57=0x39电参, 98=0x62面板)
       default: 33
       selector:
         number:
@@ -213,7 +190,7 @@ set_panel_light:
   description: 统一设置全屋 K8pro 墙壁面板的夜间指示灯规则（op=0xA3）及背光/按键指示灯 RGB 颜色（op=0xA4/0xA5）。
   fields:
     coord_id:
-      name: 网关 Coord ID（可选）
+      name: 网关 Coord ID（多网关时必填）
       required: false
       selector:
         text:
@@ -316,7 +293,6 @@ bind_panel_key:
           mode: box
     curtain_action:
       name: 窗帘动作（target_type=curtain 时填写）
-      default: open
       selector:
         select:
           options:
@@ -410,7 +386,6 @@ start_panel_key_learning:
           mode: box
     curtain_action:
       name: 窗帘动作（target_type=curtain 时填写）
-      default: open
       selector:
         select:
           options:
@@ -505,3 +480,1216 @@ bind_panel_climate:
       default: true
       selector:
         boolean:
+
+set_dimmer_group:
+  name: 控制调光灯组
+  description: 对应 Application AdjustLightSet 灯组亮度（0xAB）与色温（0xAC），不创建单路幻影实体。
+  fields:
+    tid:
+      name: 调光控制器 TID
+      required: true
+      selector:
+        text:
+    group:
+      name: 灯组编号 (1..64)
+      required: true
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 64
+          mode: box
+    kind:
+      name: 类型
+      required: true
+      default: brightness
+      selector:
+        select:
+          options:
+            - "brightness"
+            - "cct"
+    value:
+      name: 亮度 0..255 或色温 K
+      required: true
+      default: 100
+      selector:
+        number:
+          min: 0
+          max: 65535
+          mode: box
+    wait_ack:
+      name: 等待 0x90 回报
+      required: false
+      default: true
+      selector:
+        boolean:
+
+set_dimmer_config:
+  name: 设置调光参数 (A0-A5)
+  description: 对应 Application AdjustRelayAct 的周期/最小/最大/曲线/色温/变化速率设置（fam=0x12，A4 使用 sel=0x10，其余使用 0x0F）。
+  fields:
+    tid:
+      name: 调光控制器 TID
+      required: true
+      selector:
+        text:
+    channel:
+      name: 通道 (1..64)
+      required: true
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 64
+          mode: box
+    setting:
+      name: 参数代码 (A0-A5)
+      required: true
+      default: "A1"
+      selector:
+        text:
+    value:
+      name: 参数值
+      required: false
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 65535
+          mode: box
+    action:
+      name: 曲线动作（A3 使用）
+      required: false
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 255
+          mode: box
+
+set_rgbw_mode:
+  name: 设置彩光场景/模式
+  description: 对应 AdjustColorLightAct.Scene（family 0x19 op=0x20）。
+  fields:
+    tid:
+      name: 彩光控制器 TID
+      required: true
+      selector:
+        text:
+    route:
+      name: 通道 (1..64)
+      required: true
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 64
+          mode: box
+    mode:
+      name: 场景/模式值
+      required: true
+      default: 1
+      selector:
+        number:
+          min: 0
+          max: 255
+          mode: box
+    wait_ack:
+      name: 等待 0x90 回报
+      required: false
+      default: true
+      selector:
+        boolean:
+
+set_rgbw_period:
+  name: 设置彩光渐变周期
+  description: 对应 AdjustColorLightAct.ActionPeriodAdjust（sel=0x0F fam=0x19 A0）。
+  fields:
+    tid:
+      name: 彩光控制器 TID
+      required: true
+      selector:
+        text:
+    route:
+      name: 通道 (1..64)
+      required: true
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 64
+          mode: box
+    seconds:
+      name: 周期（秒）
+      required: true
+      default: 1
+      selector:
+        number:
+          min: 0
+          max: 6553
+          step: 0.1
+          mode: box
+
+set_curtain_legacy:
+  name: 旧协议窗帘控制
+  description: 对应 ElectricMotorAct 旧协议 op=0x00（0 停 / 1 开 / 2 关）。
+  fields:
+    tid:
+      name: 窗帘控制器 TID
+      required: true
+      selector:
+        text:
+    route:
+      name: 通道 (1..64)
+      required: true
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 64
+          mode: box
+    action:
+      name: 动作
+      required: true
+      default: stop
+      selector:
+        select:
+          options:
+            - "stop"
+            - "open"
+            - "close"
+    wait_ack:
+      name: 等待 0x90 回报
+      required: false
+      default: false
+      selector:
+        boolean:
+
+set_curtain_function:
+  name: 控制窗帘辅助功能
+  description: "对应 ElectricMotorAct 的照明(03)/烘干(04)/风干(05)/消毒(06)/负离子(07)/角度(20) 控制。"
+  fields:
+    tid:
+      name: 窗帘控制器 TID
+      required: true
+      selector:
+        text:
+    route:
+      name: 通道 (1..64)
+      required: true
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 64
+          mode: box
+    function:
+      name: 功能代码（十六进制，如 03/20）
+      required: true
+      default: "03"
+      selector:
+        text:
+    value:
+      name: 值
+      required: true
+      default: 1
+      selector:
+        number:
+          min: 0
+          max: 255
+          mode: box
+    wait_ack:
+      name: 等待 0x90 回报
+      required: false
+      default: false
+      selector:
+        boolean:
+
+set_curtain_config:
+  name: 配置窗帘电机参数
+  description: "对应 ElectricMotorAct 的地址(A0)/方向(B0)/手拉(C0)/行程(D0)/角度系数(E0) 配置。"
+  fields:
+    tid:
+      name: 窗帘控制器 TID
+      required: true
+      selector:
+        text:
+    route:
+      name: 通道 (1..64)
+      required: true
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 64
+          mode: box
+    setting:
+      name: 参数代码 (A0/B0/C0/D0/E0)
+      required: true
+      default: "B0"
+      selector:
+        text:
+    value:
+      name: 参数值
+      required: false
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 255
+          mode: box
+
+set_legacy_lock:
+  name: 控制传统电锁 (family 0x22)
+  description: 对应 ElectricLockAct 开锁/应急开锁/关锁/消警/对码/清码。消警不支持等待；对码/清码仅确认 A0 设置回显，不代表已配对。
+  fields:
+    tid:
+      name: 电锁控制器 TID
+      required: true
+      selector:
+        text:
+    route:
+      name: 通道 (1..64)
+      required: true
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 64
+          mode: box
+    action:
+      name: 动作
+      required: true
+      selector:
+        select:
+          options:
+            - "close"
+            - "open"
+            - "emergency_open"
+            - "cancel_alarm"
+            - "setting_code"
+            - "clear_code"
+    wait_ack:
+      name: 等待 0x90 回报
+      required: false
+      default: false
+      selector:
+        boolean:
+
+set_trigger_sensor_cfg:
+  name: 配置安防/触发传感器
+  description: 仅配置 A2 灵敏度。此 P9S 不支持触发传感器对码或清码。
+  fields:
+    tid:
+      name: 传感器 TID
+      required: true
+      selector:
+        text:
+    route:
+      name: 防区 (1..64)
+      required: true
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 64
+          mode: box
+    setting:
+      name: 参数代码 (A2)
+      required: true
+      default: "A2"
+      selector:
+        text:
+    value:
+      name: 灵敏度（16 位）
+      required: true
+      selector:
+        number:
+          min: 0
+          max: 65535
+          mode: box
+
+set_quantify_sensor_cfg:
+  name: 配置量化传感器
+  description: 对应 QuantifySensorAct 30 关联灯、31/32 阈值、33 校准（×100 有符号 16 位）。
+  fields:
+    tid:
+      name: 传感器 TID
+      required: true
+      selector:
+        text:
+    route:
+      name: 通道 (1..64)
+      required: true
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 64
+          mode: box
+    setting:
+      name: 参数代码 (30/31/32/33)
+      required: true
+      default: "0x31"
+      selector:
+        text:
+    value:
+      name: 值（30 为 0/254/255，31/32 为整数，33 为校准量）
+      required: true
+      selector:
+        number:
+          min: -327.68
+          max: 65535
+          step: 0.01
+          mode: box
+
+set_power_detection_power:
+  name: 控制功率检测开关
+  description: 对应 PowerDetectionAct Open/Close（family 0x39 op=0x21）。
+  fields:
+    tid:
+      name: 电参/断路器 TID
+      required: true
+      selector:
+        text:
+    route:
+      name: 通道 (1..64)
+      required: true
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 64
+          mode: box
+    "on":
+      name: 打开
+      required: true
+      default: true
+      selector:
+        boolean:
+
+set_power_detection_cfg:
+  name: 配置功率检测阈值
+  description: 对应 PowerDetectionAct A0 负载 / A1 下限 / A2 上限 / A3 超限动作 / A4 变比。
+  fields:
+    tid:
+      name: 电参/断路器 TID
+      required: true
+      selector:
+        text:
+    route:
+      name: 通道 (1..64)
+      required: true
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 64
+          mode: box
+    setting:
+      name: 参数代码 (A0-A4)
+      required: true
+      default: "A0"
+      selector:
+        text:
+    value:
+      name: 值
+      required: true
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 65535
+          mode: box
+
+set_music_tcon:
+  name: 控制影音时序器
+  description: 对应 AudioMusicAct.ControlTcon（00 value 35 action）。
+  fields:
+    tid:
+      name: 影音主机 TID
+      required: true
+      selector:
+        text:
+    route:
+      name: 分区 (1..64)
+      required: true
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 64
+          mode: box
+    action:
+      name: 动作
+      required: true
+      default: 1
+      selector:
+        number:
+          min: 0
+          max: 255
+          mode: box
+    value:
+      name: 值
+      required: true
+      default: 1
+      selector:
+        number:
+          min: 0
+          max: 255
+          mode: box
+
+set_fresh_air:
+  name: 控制中央新风 (family 0x17)
+  description: 覆盖 Application WindAirAct 电源/模式/送风/排风/旁通/辅热/净化/湿度设定/面板锁。
+  fields:
+    tid:
+      name: 新风主模块 TID
+      required: true
+      selector:
+        text:
+    route:
+      name: 分区 (1..64)
+      required: true
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 64
+          mode: box
+    function:
+      name: 功能
+      required: true
+      default: supply_fan
+      selector:
+        select:
+          options:
+            - "power"
+            - "mode"
+            - "supply_fan"
+            - "exhaust_fan"
+            - "bypass"
+            - "target_humidity"
+            - "assist_warm"
+            - "arefaction"
+            - "panel_lock"
+    value:
+      name: 值
+      required: true
+      default: 1
+      selector:
+        number:
+          min: 0
+          max: 65535
+          mode: box
+    wait_ack:
+      name: 等待 0x90 回报
+      required: false
+      default: false
+      selector:
+        boolean:
+
+set_panel_lock:
+  name: 设置空调/地暖/新风面板锁
+  description: Application 面板锁 0 解锁 / 1 半锁 / 2 全锁。
+  fields:
+    tid:
+      name: 设备 TID
+      required: true
+      selector:
+        text:
+    route:
+      name: 分区 (1..64)
+      required: true
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 64
+          mode: box
+    target:
+      name: 设备类型
+      required: true
+      default: ac
+      selector:
+        select:
+          options:
+            - "ac"
+            - "floor_heat"
+            - "fresh_air"
+    lock:
+      name: 锁状态 (0/1/2)
+      required: true
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 2
+          mode: box
+
+set_system_base_setting:
+  name: 设置终端基座参数 (family 0x91)
+  description: "对应 SystemBaseSetAct：D1 锁设置 / D2 工作时长 / D3 灯光模式 / D4 码 / D5 最长工作 / DA 型号 / DB 自动发现。"
+  fields:
+    tid:
+      name: 终端 TID
+      required: true
+      selector:
+        text:
+    route:
+      name: 路由
+      required: false
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 64
+          mode: box
+    setting:
+      name: 参数代码 (D1-D5/DA/DB)
+      required: true
+      default: "D2"
+      selector:
+        text:
+    value:
+      name: 值（D2/D5 为分钟，D1/D3/D4/DB 为字节）
+      required: false
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 65535
+          mode: box
+    view_type:
+      name: DA view type
+      required: false
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 255
+          mode: box
+    brand:
+      name: DA brand
+      required: false
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 255
+          mode: box
+    protocol:
+      name: DA protocol
+      required: false
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 255
+          mode: box
+    model:
+      name: DA model
+      required: false
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 255
+          mode: box
+    wait_ack:
+      name: 等待 0x90 回报
+      required: false
+      default: false
+      selector:
+        boolean:
+
+set_kswitch_state:
+  name: 同步/查询 KSwitch 面板状态 (family 0x62)
+  description: "对应 KSwitchAct.PanelStateSync (sel=0x10) / PanelQuerySync (sel=0x21)。"
+  fields:
+    tid:
+      name: KSwitch 面板 TID
+      required: true
+      selector:
+        text:
+    route:
+      name: 路由
+      required: true
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 64
+          mode: box
+    key_num:
+      name: 按键号
+      required: true
+      default: 1
+      selector:
+        number:
+          min: 0
+          max: 255
+          mode: box
+    value:
+      name: 24 位值
+      required: true
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 16777215
+          mode: box
+    selector:
+      name: 选择器（0x10 写入 / 0x21 查询）
+      required: false
+      default: "0x10"
+      selector:
+        text:
+
+set_kswitch_setting:
+  name: 设置 KSwitch 参数 (family 0x62)
+  description: "对应 KSwitchSet A0 映射/A1 显示/A2 通用参数/A3 灯光模式/A4 背光 RGB/A5 指示灯 RGB。A3–A5 写入所属网关，影响全局。A3 取 0/1/2/4，A4/A5 必须填写 RGB 原始字节。"
+  fields:
+    tid:
+      name: KSwitch 面板 TID
+      required: true
+      selector:
+        text:
+    route:
+      name: 路由
+      required: true
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 64
+          mode: box
+    setting:
+      name: 参数代码 (A0-A5)
+      required: true
+      default: "A3"
+      selector:
+        text:
+    set_cmd:
+      name: setCmd
+      required: false
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 255
+          mode: box
+    mapping_type:
+      name: MappingType
+      required: false
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 255
+          mode: box
+    mapping_sequence:
+      name: MappingSequence（8 字节十六进制）
+      required: false
+      selector:
+        text:
+    mapping_route:
+      name: MappingRouteNum
+      required: false
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 255
+          mode: box
+    param_type:
+      name: ParamSetting type
+      required: false
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 255
+          mode: box
+    param_key:
+      name: ParamSetting key
+      required: false
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 255
+          mode: box
+    param_value:
+      name: ParamSetting value（十六进制）
+      required: false
+      selector:
+        text:
+    mode:
+      name: 灯光模式
+      required: false
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 255
+          mode: box
+    rgb:
+      name: RGB（如 255,128,0）
+      required: false
+      selector:
+        text:
+
+set_wall_switch:
+  name: 设置墙壁开关绑定 (family 0x61)
+  description: "对应 WallSwitchSet Write / WriteWirelessPanel / WritePanelStatus / Setting 四种布局。"
+  fields:
+    tid:
+      name: 墙壁开关/面板 TID
+      required: true
+      selector:
+        text:
+    set_cmd:
+      name: FSetCmd（十进制）
+      required: true
+      default: "1"
+      selector:
+        text:
+    category:
+      name: FSetCategory（十六进制）
+      required: true
+      default: "0"
+      selector:
+        text:
+    device_num:
+      name: FDeviceNum
+      required: false
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 255
+          mode: box
+    device_key:
+      name: FDeviceKey
+      required: false
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 255
+          mode: box
+    switch_num:
+      name: FSwitchNum
+      required: false
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 255
+          mode: box
+    switch_act:
+      name: FSwitchAct
+      required: false
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 255
+          mode: box
+    layout:
+      name: 布局
+      required: false
+      default: write
+      selector:
+        select:
+          options:
+            - "write"
+            - "wireless"
+            - "status"
+            - "setting"
+    panel_id:
+      name: panelID（4 字节十六进制）
+      required: false
+      selector:
+        text:
+    panel_num:
+      name: panelNum
+      required: false
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 255
+          mode: box
+
+send_ir_key:
+  name: 发送红外/无线按键
+  description: 对应 InfraredAct / WirelessAct Execute(1) / Learn(2)。
+  fields:
+    tid:
+      name: 控制器 TID
+      required: true
+      selector:
+        text:
+    family:
+      name: 协议族（0x41 红外 / 0x51 无线）
+      required: true
+      default: "0x41"
+      selector:
+        text:
+    route:
+      name: 路由 (1..64)
+      required: true
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 64
+          mode: box
+    key_num:
+      name: 按键号
+      required: true
+      default: 1
+      selector:
+        number:
+          min: 0
+          max: 255
+          mode: box
+    action:
+      name: 动作（1 执行 / 2 学习）
+      required: false
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 2
+          mode: box
+
+set_floor_mode:
+  name: 设置地暖模式 (family 0x16 op=0x05)
+  description: "对应 FloorHeatingAct.SetMode，模式值来自 Translator：0 自动 / 1 手动 / 2 临时 / 3 锁定 / 4 解锁。"
+  fields:
+    tid:
+      name: 地暖主模块 TID
+      required: true
+      selector:
+        text:
+    route:
+      name: 分区 (1..64)
+      required: true
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 64
+          mode: box
+    mode:
+      name: 模式值 (0..4)
+      required: true
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 4
+          mode: box
+    wait_ack:
+      name: 等待 0x90 回报
+      required: false
+      default: false
+      selector:
+        boolean:
+
+set_music_option:
+  name: 设置影音参数 (family 0x18)
+  description: 对应 AudioMusicAct 相对音量/高音/低音/音效/播放模式。
+  fields:
+    tid:
+      name: 影音主机 TID
+      required: true
+      selector:
+        text:
+    route:
+      name: 分区 (1..64)
+      required: true
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 64
+          mode: box
+    option:
+      name: 参数
+      required: true
+      default: relative_volume
+      selector:
+        select:
+          options:
+            - "relative_volume"
+            - "treble"
+            - "bass"
+            - "effect"
+            - "play_mode"
+    value:
+      name: 值
+      required: true
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 255
+          mode: box
+
+set_ac_mode:
+  name: 设置空调原始模式 (family 0x15 op=0x20)
+  description: "Application CentralAirAct.SetMode：1 制热 / 2 制冷 / 3 送风 / 4 自动 / 5 换气清净 / 6 除湿。用于 HA 标准模式之外的 5=换气清净。"
+  fields:
+    tid:
+      name: 空调主模块 TID
+      required: true
+      selector:
+        text:
+    route:
+      name: 分区 (1..64)
+      required: true
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 64
+          mode: box
+    mode:
+      name: 原始模式值 (1..6)
+      required: true
+      default: 4
+      selector:
+        number:
+          min: 1
+          max: 6
+          mode: box
+    wait_ack:
+      name: 等待 0x90 回报
+      required: false
+      default: true
+      selector:
+        boolean:
+
+set_kswitch_energy:
+  name: 同步 KSwitch 能耗 (family 0x62)
+  description: 对应 KSwitchAct.PanelEnergySync（sel=0x21，kWh × 1000）。
+  fields:
+    tid:
+      name: KSwitch 面板 TID
+      required: true
+      selector:
+        text:
+    route:
+      name: 路由
+      required: true
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 64
+          mode: box
+    key_num:
+      name: 按键号（电量查询为 64）
+      required: true
+      default: 64
+      selector:
+        number:
+          min: 0
+          max: 255
+          mode: box
+    kwh:
+      name: 电量（kWh）
+      required: true
+      selector:
+        number:
+          min: 0
+          max: 16777.215
+          step: 0.001
+          mode: box
+
+set_dimmer_period:
+  name: 设置调光渐变周期
+  description: 对应 AdjustRelayAct.ActionPeriodAdjust（参数为秒，编码时 ×10，sel=0x0F fam=0x12 A0）。
+  fields:
+    tid:
+      name: 调光控制器 TID
+      required: true
+      selector:
+        text:
+    channel:
+      name: 通道 (1..64)
+      required: true
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 64
+          mode: box
+    seconds:
+      name: 周期（秒）
+      required: true
+      default: 1
+      selector:
+        number:
+          min: 0
+          max: 6553
+          step: 0.1
+          mode: box
+
+bind_kswitch_target:
+  name: 绑定 KSwitch 面板到空调/地暖/新风
+  description: "使用 KSwitchSet A0 绑定面板和目标分区。写面板时仅在收到匹配回报后生效；wait_ack 控制是否等到确认再返回。关闭 write_panel 仅改本地绑定。"
+  fields:
+    panel_tid:
+      name: KSwitch 面板 TID
+      required: true
+      selector:
+        text:
+    panel_route:
+      name: 面板绑定路由 (1..64)
+      required: true
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 64
+          mode: box
+    bound_type:
+      name: 目标类型
+      required: true
+      default: ac
+      selector:
+        select:
+          options:
+            - "ac"
+            - "floor_heat"
+            - "fresh_air"
+    target_tid:
+      name: 目标温控主模块 TID
+      required: true
+      selector:
+        text:
+    target_route:
+      name: 目标分区 (1..64)
+      required: true
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 64
+          mode: box
+    direct_connection:
+      name: 面板与目标直连（P9S/面板自行处理，HA 不重复转发）
+      required: false
+      default: false
+      selector:
+        boolean:
+    write_panel:
+      name: 同时下发 KSwitchSet A0 面板映射
+      required: false
+      default: true
+      selector:
+        boolean:
+    wait_ack:
+      name: 等待 0x90 回报
+      required: false
+      default: false
+      selector:
+        boolean:
+
+unbind_kswitch_target:
+  name: 解绑 KSwitch 面板目标
+  description: 写面板时，收到匹配的 KSwitchSet A0 setCmd=2 回报后移除绑定。关闭 write_panel 仅移除本地绑定。
+  fields:
+    panel_tid:
+      name: KSwitch 面板 TID
+      required: true
+      selector:
+        text:
+    panel_route:
+      name: 面板绑定路由 (1..64)
+      required: true
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 64
+          mode: box
+    bound_type:
+      name: 绑定类型
+      required: false
+      default: ac
+      selector:
+        select:
+          options:
+            - "ac"
+            - "floor_heat"
+            - "fresh_air"
+    write_panel:
+      name: 同时清除面板映射
+      required: false
+      default: true
+      selector:
+        boolean:
+    wait_ack:
+      name: 等待 0x90 回报
+      required: false
+      default: false
+      selector:
+        boolean:
+
+upload_local_pattern:
+  name: 上传 P9S 本地场景表 (family 0x92)
+  description: "对应 CoordinatorBaseSetAct.writeLocalPattern。items 每项字段：target_tid、route、res_type（0x11/0x12/0x15/0x16/0x17/0x18/0x19/0x21 等）、key_num、value（24 位整数或 6 位十六进制字符串）、delay_time（可选，秒）。最多 128 项，整表校验后逐项等待网关确认。"
+  fields:
+    coord_id:
+      name: 网关 Coord ID（多网关时必填）
+      required: false
+      selector:
+        text:
+    pattern_num:
+      name: 上传场景号 (1..63，固件暂存编号仅 6 位)
+      required: true
+      selector:
+        number:
+          min: 1
+          max: 63
+          mode: box
+    items:
+      name: 场景动作列表
+      description: "示例：[{\"target_tid\":\"AA03000000000017\",\"route\":1,\"res_type\":\"11\",\"key_num\":0,\"value\":\"0000FF\",\"delay_time\":0}]"
+      required: true
+      selector:
+        object:
+
+send_panasonic_ir_key:
+  name: 发送松下空调红外按键
+  description: "对应 InfraredPanasonicAirAct：1-based key_index 映射为 route=(index-1)//25+6、key=(index-1)%25+1。"
+  fields:
+    tid:
+      name: 红外控制器 TID
+      required: true
+      selector:
+        text:
+    key_index:
+      name: 松下红外按键序号 (1..1475)
+      required: true
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 1475
+          mode: box
+    action:
+      name: 动作（1 执行 / 2 学习）
+      required: false
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 2
+          mode: box

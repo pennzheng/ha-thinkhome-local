@@ -178,6 +178,8 @@ class ThinkHomeMusicZone(ThinkHomeEntity, MediaPlayerEntity):
             "effect": mu.effect if mu else None,
             "treble": mu.treble if mu else None,
             "bass": mu.bass if mu else None,
+            "online": mu.online if mu else None,
+            "linkage_state": mu.linkage_state if mu else None,
         }
 
     async def async_turn_on(self) -> None:
@@ -223,3 +225,27 @@ class ThinkHomeMusicZone(ThinkHomeEntity, MediaPlayerEntity):
         if src_id is None:
             raise HomeAssistantError(f"不支持的音源：{source}")
         await self._client.async_set_music(self._tid, self._route, MUS_OP_SOURCE, src_id)
+
+    async def async_set_relative_volume(self, delta: int) -> None:
+        if not self._runtime.write_allowed:
+            raise HomeAssistantError("当前处于全局只读模式，请在集成「配置」中关闭只读模式后再操作。")
+        await self._client.async_set_music_relative_volume(self._tid, self._route, int(delta))
+
+    async def async_set_tone(
+        self,
+        *,
+        treble: int | None = None,
+        bass: int | None = None,
+        effect: int | None = None,
+        play_mode: int | None = None,
+    ) -> None:
+        if not self._runtime.write_allowed:
+            raise HomeAssistantError("当前处于全局只读模式，请在集成「配置」中关闭只读模式后再操作。")
+        await self._client.async_set_music_tone(
+            self._tid,
+            self._route,
+            treble=treble,
+            bass=bass,
+            effect=effect,
+            play_mode=play_mode,
+        )

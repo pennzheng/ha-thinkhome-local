@@ -1,4 +1,4 @@
-"""Constants, universal hardware catalog, and dynamic terminal models for ThinkHome P9S Local (v0.5.0)."""
+"""Constants, universal hardware catalog, and dynamic terminal models for ThinkHome Local (v0.5.0)."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -44,6 +44,7 @@ PLATFORMS: tuple[str, ...] = (
 FAM_SWITCH = 0x11
 FAM_DIMMER = 0x12
 FAM_THERMOSTAT = 0x13
+FAM_MACHINERY_AIR = 0x14
 FAM_AC = 0x15
 FAM_FLOOR_HEAT = 0x16
 DEFAULT_FLOOR_ROUTES = (1, 2, 3, 4)  # P9X-DN can be silent until the first control.
@@ -51,7 +52,8 @@ FAM_FRESH_AIR = 0x17
 FAM_MUSIC = 0x18
 FAM_RGBW = 0x19        # FUN_080258d4: RGBW color light (NOT generic door lock!)
 FAM_CURTAIN = 0x21
-FAM_CURTAIN_GRP = 0x22
+# ThinkHome.Application.dll treats family 0x22 as the legacy wired electric lock.
+FAM_LEGACY_LOCK = 0x22
 FAM_SECURITY = 0x31
 FAM_ENV_SENSOR = 0x32
 FAM_METER = 0x39
@@ -61,7 +63,9 @@ FAM_PANEL_BIND = 0x61    # sel=0x0F sub=0/3: K8pro/panel physical key binding, l
 FAM_PANEL_SYNC = 0x62
 FAM_PANEL_BIND_EXT = 0x64
 FAM_IR = 0x71
-FAM_F1F2 = 0x91        # sel=0x0F, d18=0xD1 (smart lock / F1) or 0xD2 (power limit)
+# ThinkHome.Application.dll calls this the terminal base/system family: D1-D5/DA/DB.
+FAM_SYSTEM_BASE = 0x91
+FAM_F1F2 = FAM_SYSTEM_BASE  # backward-compatible alias
 FAM_SCENE_PROG = 0x92  # sel=0x0F, 18B scene table upload (FUN_0800a83c)
 
 # Hardware type codes returned by P9S CMD 0x07 subtype 5 (firmware + live-verified)
@@ -217,6 +221,9 @@ NAME_TO_PANEL_GESTURE: dict[str, int] = {
     "释放": PANEL_GESTURE_RELEASE,
 }
 
+EVENT_ENERGY_QUERY = "thinkhome_p9s_energy_query"
+EVENT_WORK_REMINDER = "thinkhome_p9s_work_reminder"
+EVENT_SECURITY = "thinkhome_p9s_security"
 EVENT_PANEL_BUTTON_PRESS = "thinkhome_p9s_button_press"
 STORAGE_KEY_BINDINGS = "thinkhome_p9s_panel_bindings"
 STORAGE_VERSION_BINDINGS = 1
@@ -259,7 +266,7 @@ class HardwareProfile:
 
 HW_TYPE_CATALOG: dict[int, HardwareProfile] = {
     HW_TYPE_P9S: HardwareProfile(
-        HW_TYPE_P9S, "P9S", "P9S (THP-H9SGD)", "ThinkHome P9S 主机", channels=0
+        HW_TYPE_P9S, "P9S", "P9S (THP-H9SGD)", "ThinkHome 主机", channels=0
     ),
     HW_TYPE_RELAY_8CH_A: HardwareProfile(
         HW_TYPE_RELAY_8CH_A, "P8C", "P8C (0x0005)", "ThinkHome 8路灯控", channels=8
@@ -332,17 +339,31 @@ AC_MODE_MAP: dict[int, str] = {
     2: "cool",
     3: "fan_only",
     4: "auto",
+    5: "fan_only",  # Translator: 05 换气清净 / ventilation
     6: "dry",
 }
-HVAC_TO_AC_MODE: dict[str, int] = {v: k for k, v in AC_MODE_MAP.items()}
+# HA's fan_only control maps to mode 3; mode 5 is feedback-only unless the
+# caller sends a raw control value (AC_MODE_MAP retains the label mapping).
+HVAC_TO_AC_MODE: dict[str, int] = {"heat": 1, "cool": 2, "fan_only": 3, "auto": 4, "dry": 6}
+AC_MODE_RAW_LABELS: dict[int, str] = {
+    1: "制热",
+    2: "制冷",
+    3: "送风",
+    4: "自动",
+    5: "换气清净",
+    6: "除湿",
+}
 
+# ThinkHome_CommandTranslator.AirConditionerCommand labels these wire values as
+# auto/high/medium/low/very_high/very_low. Known PX classes use the more specific
+# PX_FAN_MAPS table below; this is the safe generic fallback.
 AC_FAN_MAP: dict[int, str] = {
     0: "auto",
-    1: "low",
-    2: "medium_low",
-    3: "medium",
-    4: "medium_high",
-    5: "high",
+    1: "high",
+    2: "medium",
+    3: "low",
+    4: "very_high",
+    5: "very_low",
 }
 # PX classes from the Ebrain catalog, speed labels from DeviceBaseCmds key 48.
 # Only assign physical labels where the source explicitly gives a direction.
@@ -365,35 +386,70 @@ PX_FAN_MAPS = {
 }
 
 AC_SWING_MAP: dict[int, str] = {
-    0: "auto",
+    0: "pos_0",
     1: "pos_1",
     2: "pos_2",
     3: "pos_3",
     4: "pos_4",
     5: "pos_5",
+    6: "stop",
     7: "swing",
+    8: "auto",
+    9: "swing_vertical",
+    10: "swing_horizontal",
 }
 SWING_TO_AC_WIND: dict[str, int] = {v: k for k, v in AC_SWING_MAP.items()}
 
-# P9X-XF Fresh Air / ERV mode & fan mappings (family 0x17)
+# P9X-XF Fresh Air / ERV mode & fan mappings (family 0x17).
+# Labels and numeric values come from ThinkHome_CommandTranslator.FreshAirCommand.
 FA_MODE_MAP: dict[int, str] = {
-    1: "auto",
-    2: "ventilation",
-    3: "heat_exchange",
-    4: "bypass",
-    5: "sleep",
-    6: "dehumidify",
+    1: "standby",
+    2: "auto",
+    3: "external_circulation",
+    4: "internal_circulation",
+    5: "sterilize",
+    6: "manual",
+    7: "strong",
+    8: "economy",
+    9: "ventilation",
+    10: "exhaust",
+    11: "spring_autumn",
+    12: "antifreeze",
+    13: "heat_exchange",
+    14: "normal",
 }
 PRESET_TO_FA_MODE: dict[str, int] = {v: k for k, v in FA_MODE_MAP.items()}
 
+# 0x30 supply-fan values: 1 high, 2 medium, 3 low, 4 stop, 5 auto.
 FA_FAN_MAP: dict[int, str] = {
-    0: "auto",
-    1: "low",
+    0: "unknown",
+    1: "high",
     2: "medium",
-    3: "high",
-    4: "boost",
+    3: "low",
+    4: "stop",
+    5: "auto",
 }
-SPEED_TO_FA_FAN: dict[str, int] = {v: k for k, v in FA_FAN_MAP.items()}
+SPEED_TO_FA_FAN: dict[str, int] = {
+    "high": 1,
+    "medium": 2,
+    "low": 3,
+    "stop": 4,
+    "auto": 5,
+}
+
+# Floor-heating mode values from ThinkHome_CommandTranslator.FloorHeatingCommand.
+FLOOR_MODE_MAP: dict[int, str] = {
+    0: "auto",
+    1: "manual",
+    2: "temporary",
+    3: "locked",
+    4: "unlocked",
+}
+FLOOR_PANEL_LOCK_MAP: dict[int, str] = {
+    0: "unlocked",
+    1: "half_locked",
+    2: "fully_locked",
+}
 
 # P9X-YY Background Music source labels (family 0x18)
 MUSIC_SOURCE_MAP: dict[int, str] = {
@@ -442,6 +498,8 @@ class DiscoveredTerminal:
     curtain_routes: list[int] = field(default_factory=list)
     security_zones: list[int] = field(default_factory=list)
     f1_lock_routes: list[int] = field(default_factory=list)
+    water_heater_routes: list[int] = field(default_factory=list)
+    machinery_air_routes: list[int] = field(default_factory=list)
     families_seen: set[int] = field(default_factory=set)
 
     @property
@@ -470,7 +528,7 @@ class DiscoveredTerminal:
     def default_device_name(self) -> str:
         suffix = self.tid[-4:].upper()
         if self.hw_type == HW_TYPE_P9S:
-            return f"ThinkHome P9S 主机 ({suffix})"
+            return f"{HW_TYPE_CATALOG[HW_TYPE_P9S].display_name} ({suffix})"
         if self.hw_type in (HW_TYPE_P8C, HW_TYPE_RELAY_8CH_A):
             return f"ThinkHome P8C 灯控 #{self.physical_num or 1} ({suffix})"
         if self.hw_type in BREAKER_HW_TYPES:

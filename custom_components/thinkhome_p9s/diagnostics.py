@@ -1,4 +1,4 @@
-"""Diagnostics support for ThinkHome P9S Local (Download Diagnostics in HA UI)."""
+"""Diagnostics support for ThinkHome Local (Download Diagnostics in HA UI)."""
 from __future__ import annotations
 
 from dataclasses import asdict
@@ -73,6 +73,8 @@ def build_diagnostics_payload(runtime: Any, entry: ConfigEntry) -> dict[str, Any
                 "curtain_routes": sorted(term.curtain_routes),
                 "security_zones": sorted(term.security_zones),
                 "f1_lock_routes": sorted(term.f1_lock_routes),
+                "water_heater_routes": sorted(term.water_heater_routes),
+                "machinery_air_routes": sorted(term.machinery_air_routes),
             }
         )
 
@@ -95,6 +97,63 @@ def build_diagnostics_payload(runtime: Any, entry: ConfigEntry) -> dict[str, Any
     env_sensors_out = [
         {"tid": _mask_tid(tid), **asdict(env)}
         for tid, env in sorted(st.env_sensors.items())
+    ]
+
+    dimmer_groups_out = [
+        {"tid": _mask_tid(tid), "route": route, **asdict(grp)}
+        for (tid, route), grp in sorted(st.dimmer_groups.items())
+    ]
+
+    driver_types_out = [
+        {"tid": _mask_tid(tid), "route": route, "driver_type": value}
+        for (tid, route), value in sorted(st.driver_types.items())
+    ]
+
+    fresh_airs_out = [
+        {"tid": _mask_tid(tid), "route": route, **asdict(fa)}
+        for (tid, route), fa in sorted(st.fresh_airs.items())
+    ]
+
+    legacy_locks_out = [
+        {"tid": _mask_tid(tid), "route": route, **asdict(lock)}
+        for (tid, route), lock in sorted(st.legacy_locks.items())
+    ]
+
+    kswitch_bindings_out = [
+        {
+            "panel_tid": _mask_tid(b.panel_tid),
+            "panel_route": b.panel_route,
+            "bound_type": b.bound_type,
+            "target_tid": _mask_tid(b.target_tid),
+            "target_route": b.target_route,
+            "direct_connection": b.direct_connection,
+            "updated_at": b.updated_at,
+        }
+        for b in sorted(
+            st.kswitch_bindings.values(),
+            key=lambda item: (item.panel_tid, item.panel_route),
+        )
+    ]
+
+    water_heaters_out = [
+        {"tid": _mask_tid(tid), "route": route, **asdict(wh)}
+        for (tid, route), wh in sorted(st.water_heaters.items())
+    ]
+
+    machinery_airs_out = [
+        {"tid": _mask_tid(tid), "route": route, **asdict(air)}
+        for (tid, route), air in sorted(st.machinery_airs.items())
+    ]
+
+    remote_controls_out = [
+        {
+            "tid": _mask_tid(tid),
+            "family": f"0x{family:02X}",
+            "route": route,
+            "last_ok": state.last_ok,
+            "last_ts": state.last_ts,
+        }
+        for (tid, family, route), state in sorted(st.remote_controls.items())
     ]
 
     raw_devices_out = [
@@ -172,10 +231,30 @@ def build_diagnostics_payload(runtime: Any, entry: ConfigEntry) -> dict[str, Any
         "ac_scan": client.ac_scan.snapshot() if client.ac_scan else None,
         "floor_zones": floor_zones_out,
         "env_sensors": env_sensors_out,
+        "power_meters": [
+            {"tid": _mask_tid(tid), "route": route, **asdict(meter)}
+            for (tid, route), meter in sorted(st.meters_by_route.items())
+        ],
+        "resource_settings": [
+            {"tid": _mask_tid(tid), "family": f"0x{family:02X}", "route": route, **settings}
+            for (tid, family, route), settings in sorted(st.resource_settings.items())
+        ],
+        "dimmer_groups": dimmer_groups_out,
+        "driver_types": driver_types_out,
+        "fresh_airs": fresh_airs_out,
+        "legacy_locks": legacy_locks_out,
+        "kswitch_bindings": kswitch_bindings_out,
+        "water_heaters": water_heaters_out,
+        "machinery_airs": machinery_airs_out,
+        "remote_controls": remote_controls_out,
+        "system_settings": {
+            f"{_mask_tid(tid)}/{route}": {f"0x{op:02X}": value for op, value in sorted(vals.items())}
+            for (tid, route), vals in sorted(st.system_settings.items())
+        },
         "raw_devices": raw_devices_out,
         "panel_bindings": {
             "key_bindings_count": len(st.panel_key_bindings),
-            "climate_bindings_count": len(st.panel_climate_bindings),
+            "climate_bindings_count": len(st.kswitch_bindings),
             "learning_active": st.panel_learning_active,
         },
         "cmd07_samples": cmd07_samples_out,

@@ -14,6 +14,7 @@ import asyncio
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 import logging
 from time import monotonic
 from typing import Awaitable, Callable, Sequence
@@ -29,15 +30,15 @@ from .const import (
     DEFAULT_DISCOVERY_WINDOW_SECONDS,
     HW_TYPE_P4DC,
     HW_TYPE_P9S,
+    NAME_TO_PANEL_CLIMATE_TYPE,
     PANEL_BIND_OP_BIND,
     PANEL_BIND_OP_CANCEL_LEARN,
     PANEL_BIND_OP_UNBIND,
     PANEL_BIND_SUB_LED,
     PANEL_CURTAIN_ACTION_OPEN,
     PANEL_GESTURE_SINGLE,
+    PANEL_HW_TYPES,
     PANEL_OP_BG_COLOR,
-    PANEL_OP_CLIMATE_BIND,
-    PANEL_OP_IND_COLOR,
     PANEL_OP_NIGHT_MODE,
     PANEL_OP_SHOW_ITEM,
     PANEL_TARGET_CURTAIN,
@@ -56,6 +57,7 @@ from .discovery import (
 from .protocol import (
     AC_OP_FAN,
     AC_OP_MODE,
+    AC_OP_PANEL_LOCK,
     AC_OP_POWER,
     AC_OP_TARGET_TEMP,
     AC_OP_WIND_DIR,
@@ -63,44 +65,56 @@ from .protocol import (
     CURTAIN_OP_TILT,
     DIM_OP_BRIGHTNESS,
     DIM_OP_CCT,
-    FA_OP_AUX_HEAT,
-    FA_OP_BYPASS,
-    FA_OP_FAN,
-    FA_OP_FILTER_RESET,
-    FA_OP_MODE,
-    FA_OP_PANEL_LOCK,
+    DIM_OP_GROUP_BRIGHTNESS,
+    DIM_OP_GROUP_CCT,
+    FA_OP_ONLINE,
     FA_OP_POWER,
-    FA_OP_TARGET_HUM,
-    FA_OP_TARGET_TEMP,
+    FA_OP_SUPPLY_FAN,
     F1LockState,
     FLOOR_OP_MODE,
+    FLOOR_OP_ONLINE,
     FLOOR_OP_PANEL_LOCK,
     FLOOR_OP_POWER,
     FLOOR_OP_TARGET_TEMP,
     Frame5A,
+    KSwitchBinding,
+    LOCK_OP_POWER,
+    MUS_OP_BASS,
+    MUS_OP_EFFECT,
+    MUS_OP_PLAY_MODE,
+    MUS_OP_REMOTE,
+    MUS_OP_TREBLE,
     P9SStateStore,
-    PanelClimateBinding,
     PanelKeyBinding,
     RGBW_OP_BRIGHTNESS,
     RGBW_OP_MODE,
     RGBW_OP_RGB,
     RGBW_OP_TWO_BYTE,
-    SEC_CFG_OP_B2,
     StreamParser5A,
     build_cmd02_challenge,
     build_cmd05_login_ok,
     build_cmd08_time_sync,
     build_cmd0a_bind,
     build_cmd10_ac,
+    build_cmd10_color_period,
     build_cmd10_curtain,
-    build_cmd10_curtain_group,
+    build_cmd10_curtain_config,
+    build_cmd10_curtain_function,
+    build_cmd10_curtain_legacy,
     build_cmd10_dimmer,
+    build_cmd10_dimmer_config,
+    build_cmd10_dimmer_group,
     build_cmd10_f1_lock,
     build_cmd10_floor_heat,
     build_cmd10_fresh_air,
+    build_cmd10_ir_key,
     build_cmd10_keypad_scene,
+    build_cmd10_kswitch_setting,
+    build_cmd10_kswitch_state,
+    build_cmd10_legacy_lock,
+    build_cmd10_local_pattern,
     build_cmd10_music,
-    build_cmd10_panel_climate_bind,
+    build_cmd10_music_tcon,
     build_cmd10_panel_color,
     build_cmd10_panel_key_bind,
     build_cmd10_panel_key_learn_cancel,
@@ -109,12 +123,19 @@ from .protocol import (
     build_cmd10_panel_key_unbind,
     build_cmd10_panel_night_mode,
     build_cmd10_panel_show_item,
+    build_cmd10_power_detection_cfg,
+    build_cmd10_power_detection_power,
+    build_cmd10_quantify_sensor_cfg,
     build_cmd10_query,
     build_cmd10_raw,
     build_cmd10_rgbw,
-    build_cmd10_security_cfg,
     build_cmd10_single_power,
+    build_cmd10_system_base_setting,
+    build_cmd10_trigger_sensor_cfg,
+    build_cmd10_wall_switch,
     build_ebrain_heartbeat_ack,
+    normalize_tid,
+    panasonic_ir_route_key,
     build_cmd16_heartbeat_ack,
     build_cmdfe_discovery,
     panel_rgb_7to8,
@@ -205,6 +226,14 @@ class _HeartbeatSession:
         }
 
 
+# KSwitchAct.PanelStateSync keys, indexed by the target report operation.
+_PANEL_FEEDBACK = {
+    "ac_zone": (0, {0x01: 16, AC_OP_POWER: 17, AC_OP_MODE: 18, AC_OP_FAN: 19, AC_OP_TARGET_TEMP: 20}),
+    "floor_zone": (1, {FLOOR_OP_ONLINE: 32, FLOOR_OP_POWER: 33, FLOOR_OP_TARGET_TEMP: 34}),
+    "fresh_air": (2, {FA_OP_ONLINE: 48, FA_OP_POWER: 49, FA_OP_SUPPLY_FAN: 50}),
+}
+
+
 class P9SClient:
     """Persistent asyncio connection manager for ThinkHome P9S (:3030)."""
 
@@ -226,13 +255,14 @@ class P9SClient:
         rediscover_cooldown: float = 60.0,
         learned_short_heartbeat: bool = False,
         control_allowed: Callable[[], bool] | None = None,
+        owns_terminal: Callable[[str], bool] | None = None,
         local_now: Callable[[], datetime] = datetime.now,
         connection_factory: ConnectionFactory = _default_open_connection,
         rediscover_fn: RediscoverFn | None = None,
     ) -> None:
         self.host = host
         self.port = port
-        self._bind_terminals: list[str] = [t.upper() for t in bind_terminals]
+        self._bind_terminals: list[str] = [normalize_tid(t) for t in bind_terminals]
         self.expected_coord_id = expected_coord_id.upper() if expected_coord_id else None
         self.subnet_prefix = subnet_prefix or subnet_prefix_from_ip(host)
         self._on_host_changed = on_host_changed
@@ -249,6 +279,8 @@ class P9SClient:
         self._hb_session: _HeartbeatSession | None = None
         self._hb_history: deque[dict] = deque(maxlen=16)
         self._control_allowed = control_allowed
+        self._owns_terminal = owns_terminal
+        self._panel_reports: dict[int, int] = {}
         self._local_now = local_now
         self._connection_factory = connection_factory
         self._rediscover_fn = rediscover_fn
@@ -265,18 +297,23 @@ class P9SClient:
         self._reconnect_for_control = False
         self.control_reconnects = 0
         self._tx_lock = asyncio.Lock()
+        self._mapping_pending: dict[
+            tuple[str, int, int], tuple[KSwitchBinding, bool, asyncio.Future[bool]]
+        ] = {}
+        # One staging buffer per gateway, shared by every local scene number.
+        self._pattern_lock = asyncio.Lock()
+        self._pattern_ack: tuple[str, int, int, int, asyncio.Future[bool]] | None = None
         self._writer: asyncio.StreamWriter | None = None
         self._session_bound: set[str] = set()
+        self._bind_locks: dict[str, asyncio.Lock] = {}
         self._session_was_ready = False
         self._in_discovery_window = False
+        self._clock_sync_pending = False
         self._ac_scan_pending = False
         self._ac_refresh_timer: asyncio.TimerHandle | None = None
         self.ac_scan: ACScan | None = None
         self._last_rediscover_ts: float = -1e9
-        # (tid, channel) -> list of pending (expected_on, Future[bool])
-        self._pending_switch_acks: dict[
-            tuple[str, int], list[tuple[bool, asyncio.Future[bool]]]
-        ] = {}
+        self._pairing: set[tuple[str, int]] = set()
         # (ev_type, tid, route, op) -> list of pending (expected_val, Future[bool])
         self._pending_cmd_acks: dict[
             tuple[str, str, int, int], list[tuple[int, asyncio.Future[bool]]]
@@ -471,7 +508,9 @@ class P9SClient:
             self.control_reconnects += 1
             _LOGGER.warning("P9S %s no heartbeat or status for %.1fs, reconnecting before control", self.host, age)
             writer.close()
-        if self._task is None or self._task.done() or self._stop_event.is_set():
+        if (self._task is None or self._task.done() or self._stop_event.is_set()
+                or self._task is asyncio.current_task()):
+            # The reader itself drives the handshake and cannot wait for it.
             raise ConnectionError("网关尚未连接，未发送控制指令")
         if writer is not None and writer.is_closing():
             self._ready_event.clear()
@@ -485,20 +524,20 @@ class P9SClient:
 
     async def _prepare_control(self, tid: str) -> None:
         await self._ensure_control_session()
-        if tid not in self._session_bound:
-            writer = self._writer
-            await self._bind_if_needed(tid)
-            await asyncio.sleep(0.15)
-            if writer is not self._writer or not self.state.ready:
-                raise ConnectionError("绑定终端时网关断开，未发送控制指令")
+        await self._bind_if_needed(tid, for_control=True)
 
-    async def _send_raw(self, raw: bytes, *, manual_refresh: bool = False) -> None:
+    async def _send_raw(
+        self, raw: bytes, *, manual_refresh: bool = False,
+        before_write: Callable[[], None] | None = None,
+    ) -> None:
         writer = self._writer
         async with self._tx_lock:
             if writer is None or writer is not self._writer or writer.is_closing():
                 raise ConnectionError("P9S TCP connection is not open")
             # Options and gateway identity can change while waiting for a reconnect or the lock.
             # Normal discovery also uses 0A and must still work in read-only mode.
+            if raw[4] == 0x10 and not self.state.ready:
+                raise ConnectionError("网关会话已失效，未发送控制指令")
             if raw[4] in (0x08, 0x10) or manual_refresh:
                 if self._control_allowed and not self._control_allowed():
                     raise ConnectionError("当前为全局只读模式，未发送控制指令")
@@ -511,6 +550,9 @@ class P9SClient:
                     raw[2],
                     raw.hex().upper(),
                 )
+            # Arm transactional ACKs only after acquiring the wire, before drain can yield.
+            if before_write is not None:
+                before_write()
             writer.write(raw)
             await writer.drain()
 
@@ -530,41 +572,15 @@ class P9SClient:
         On slower 9600 bps P9C breakers, callers may pass raise_on_timeout=False so a
         delayed RS-485 poll does not surface a false error when the TCP write succeeded.
         """
-        tid_up = tid.upper()
-        await self._prepare_control(tid_up)
-
-        fut: asyncio.Future[bool] | None = None
-        key = (tid_up, channel)
-        if wait_ack:
-            loop = asyncio.get_running_loop()
-            fut = loop.create_future()
-            self._pending_switch_acks.setdefault(key, []).append((on, fut))
-
+        tid_up = normalize_tid(tid)
         frame = build_cmd10_single_power(0, tid_up, channel, on)
-        try:
-            await self._send_raw(frame)
-            if fut is None:
-                return True
-            try:
-                return await asyncio.wait_for(fut, timeout=timeout)
-            except asyncio.TimeoutError as err:
-                if raise_on_timeout:
-                    raise TimeoutError(f"{timeout:g} 秒内未收到网关回执，请核对实际状态") from err
-                _LOGGER.debug(
-                    "CMD 0x10 switch %s ch=%d on=%s sent without immediate CMD 0x90 echo within %.1fs",
-                    tid_up,
-                    channel,
-                    on,
-                    timeout,
-                )
-                return False
-        finally:
-            if fut is not None:
-                waiters = self._pending_switch_acks.get(key)
-                if waiters:
-                    self._pending_switch_acks[key] = [w for w in waiters if w[1] is not fut]
-                    if not self._pending_switch_acks[key]:
-                        del self._pending_switch_acks[key]
+        confirmed = await self._send_cmd10_with_ack(
+            tid_up, frame, ack_key=("switch", tid_up, channel, 0),
+            expected_val=int(on), wait_ack=wait_ack, timeout=timeout,
+        )
+        if not confirmed and raise_on_timeout:
+            raise TimeoutError(f"{timeout:g} 秒内未收到网关回执，请核对实际状态")
+        return confirmed
 
     async def _send_cmd10_with_ack(
         self,
@@ -577,42 +593,50 @@ class P9SClient:
         timeout: float = 4.0,
     ) -> bool:
         """Send a CMD 0x10 frame on a ready session and optionally wait for CMD 0x90 echo."""
-        tid_up = tid.upper()
-        await self._prepare_control(tid_up)
+        if wait_ack and (ack_key is None or expected_val is None):
+            raise ValueError("该指令没有可匹配的设备确认，请关闭 wait_ack")
+        await self._prepare_control(tid)
+        return await self._write_with_ack(frame, ack_key, expected_val, wait_ack, timeout)
 
-        fut: asyncio.Future[bool] | None = None
-        if wait_ack and ack_key is not None and expected_val is not None:
-            loop = asyncio.get_running_loop()
-            fut = loop.create_future()
+    async def _write_with_ack(
+        self, frame: bytes, ack_key: tuple[str, str, int, int] | None,
+        expected_val: int | None, wait_ack: bool, timeout: float,
+    ) -> bool:
+        """Arm only inside the writer lock, after terminal or slot-0 preparation."""
+        if not wait_ack:
+            await self._send_raw(frame)
+            return True
+        assert ack_key is not None and expected_val is not None
+        fut = asyncio.get_running_loop().create_future()
+
+        def arm() -> None:
             self._pending_cmd_acks.setdefault(ack_key, []).append((expected_val, fut))
 
         try:
-            await self._send_raw(frame)
-            if fut is None:
-                return True
+            await self._send_raw(frame, before_write=arm)
             try:
                 return await asyncio.wait_for(fut, timeout=timeout)
             except asyncio.TimeoutError:
                 _LOGGER.debug(
-                    "CMD 0x10 sent to %s (key=%s, val=%s) without immediate CMD 0x90 echo within %.1fs",
-                    tid_up,
+                    "CMD 0x10 (key=%s, val=%s) without immediate CMD 0x90 echo within %.1fs",
                     ack_key,
                     expected_val,
                     timeout,
                 )
                 return False
         finally:
-            if fut is not None and ack_key is not None:
-                waiters = self._pending_cmd_acks.get(ack_key)
-                if waiters:
-                    self._pending_cmd_acks[ack_key] = [w for w in waiters if w[1] is not fut]
-                    if not self._pending_cmd_acks[ack_key]:
-                        del self._pending_cmd_acks[ack_key]
+            if fut.done() and not fut.cancelled():
+                fut.exception()  # A concurrent disconnect can fail both drain and the waiter.
+            waiters = self._pending_cmd_acks.get(ack_key)
+            if waiters:
+                self._pending_cmd_acks[ack_key] = [w for w in waiters if w[1] is not fut]
+                if not self._pending_cmd_acks[ack_key]:
+                    del self._pending_cmd_acks[ack_key]
 
     async def async_set_ac_power(
         self, tid: str, route: int, on: bool, *, wait_ack: bool = True, timeout: float = 4.0
     ) -> bool:
-        tid_up = tid.upper()
+        tid_up = normalize_tid(tid)
         val = 1 if on else 0
         frame = build_cmd10_ac(0, tid_up, route, AC_OP_POWER, val)
         return await self._send_cmd10_with_ack(
@@ -627,7 +651,9 @@ class P9SClient:
     async def async_set_ac_mode(
         self, tid: str, route: int, mode_val: int, *, wait_ack: bool = True, timeout: float = 4.0
     ) -> bool:
-        tid_up = tid.upper()
+        tid_up = normalize_tid(tid)
+        if not 1 <= mode_val <= 6:
+            raise ValueError("AC mode must be 1..6")
         frame = build_cmd10_ac(0, tid_up, route, AC_OP_MODE, mode_val)
         return await self._send_cmd10_with_ack(
             tid_up,
@@ -641,7 +667,7 @@ class P9SClient:
     async def async_set_ac_fan(
         self, tid: str, route: int, fan_val: int, *, wait_ack: bool = True, timeout: float = 4.0
     ) -> bool:
-        tid_up = tid.upper()
+        tid_up = normalize_tid(tid)
         frame = build_cmd10_ac(0, tid_up, route, AC_OP_FAN, fan_val)
         return await self._send_cmd10_with_ack(
             tid_up,
@@ -655,7 +681,7 @@ class P9SClient:
     async def async_set_ac_temperature(
         self, tid: str, route: int, temp_c: float, *, wait_ack: bool = True, timeout: float = 4.0
     ) -> bool:
-        tid_up = tid.upper()
+        tid_up = normalize_tid(tid)
         val = max(16, min(32, int(round(temp_c))))
         frame = build_cmd10_ac(0, tid_up, route, AC_OP_TARGET_TEMP, val)
         return await self._send_cmd10_with_ack(
@@ -670,7 +696,7 @@ class P9SClient:
     async def async_set_floor_power(
         self, tid: str, route: int, on: bool, *, wait_ack: bool = True, timeout: float = 4.0
     ) -> bool:
-        tid_up = tid.upper()
+        tid_up = normalize_tid(tid)
         # Firmware verified (0x08019864 L26561 & 0x08019618 L26283):
         # P9X-DN op=0x04 wire polarity is inverted: 0 -> RS-485 01 (ON), 1 -> RS-485 00 (OFF).
         val = 0 if on else 1
@@ -687,7 +713,7 @@ class P9SClient:
     async def async_set_floor_mode(
         self, tid: str, route: int, mode_val: int, *, wait_ack: bool = True, timeout: float = 4.0
     ) -> bool:
-        tid_up = tid.upper()
+        tid_up = normalize_tid(tid)
         frame = build_cmd10_floor_heat(0, tid_up, route, FLOOR_OP_MODE, mode_val)
         return await self._send_cmd10_with_ack(
             tid_up,
@@ -701,7 +727,7 @@ class P9SClient:
     async def async_set_floor_temperature(
         self, tid: str, route: int, temp_c: float, *, wait_ack: bool = True, timeout: float = 4.0
     ) -> bool:
-        tid_up = tid.upper()
+        tid_up = normalize_tid(tid)
         clamped = max(5.0, min(35.0, round(temp_c * 2.0) / 2.0))
         val16 = int(round(clamped * 10.0))
         frame = build_cmd10_floor_heat(0, tid_up, route, FLOOR_OP_TARGET_TEMP, val16)
@@ -717,7 +743,7 @@ class P9SClient:
     async def async_set_floor_panel_lock(
         self, tid: str, route: int, lock_val: int, *, wait_ack: bool = True, timeout: float = 4.0
     ) -> bool:
-        tid_up = tid.upper()
+        tid_up = normalize_tid(tid)
         frame = build_cmd10_floor_heat(0, tid_up, route, FLOOR_OP_PANEL_LOCK, lock_val)
         return await self._send_cmd10_with_ack(
             tid_up,
@@ -732,7 +758,7 @@ class P9SClient:
         self, tid: str, route: int, value: int, *, wait_ack: bool = False, timeout: float = 3.0
     ) -> bool:
         """Control P9X-CL curtain track: value=0..100 (%), 0xF2 (open), 0xF1 (stop), 0xF0 (close)."""
-        tid_up = tid.upper()
+        tid_up = normalize_tid(tid)
         if value not in (CURTAIN_VAL_STOP, CURTAIN_VAL_CLOSE, CURTAIN_VAL_OPEN) and not (0 <= value <= 100):
             raise ValueError(f"curtain value must be 0..100 or 0xF0/0xF1/0xF2, got {value}")
         frame = build_cmd10_curtain(0, tid_up, route, value, op=CURTAIN_OP_POSITION)
@@ -749,7 +775,7 @@ class P9SClient:
         self, tid: str, route: int, tilt: int, *, wait_ack: bool = False, timeout: float = 3.0
     ) -> bool:
         """Control venetian blind slat angle (family 0x21, op=0x20, 0..100)."""
-        tid_up = tid.upper()
+        tid_up = normalize_tid(tid)
         val = max(0, min(100, int(tilt)))
         frame = build_cmd10_curtain(0, tid_up, route, val, op=CURTAIN_OP_TILT)
         return await self._send_cmd10_with_ack(
@@ -764,7 +790,7 @@ class P9SClient:
     async def async_set_ac_wind_dir(
         self, tid: str, route: int, wind_dir: int, *, wait_ack: bool = True, timeout: float = 4.0
     ) -> bool:
-        tid_up = tid.upper()
+        tid_up = normalize_tid(tid)
         frame = build_cmd10_ac(0, tid_up, route, AC_OP_WIND_DIR, wind_dir)
         return await self._send_cmd10_with_ack(
             tid_up,
@@ -775,11 +801,28 @@ class P9SClient:
             timeout=timeout,
         )
 
+    async def async_set_ac_panel_lock(
+        self, tid: str, route: int, lock_val: int, *, wait_ack: bool = True, timeout: float = 4.0
+    ) -> bool:
+        """Family 0x15 CentralAirAct panel lock: 0 unlock, 1 half lock, 2 full lock."""
+        if lock_val not in (0, 1, 2):
+            raise ValueError(f"AC panel lock must be 0, 1 or 2, got {lock_val}")
+        tid_up = normalize_tid(tid)
+        frame = build_cmd10_ac(0, tid_up, route, AC_OP_PANEL_LOCK, lock_val)
+        return await self._send_cmd10_with_ack(
+            tid_up,
+            frame,
+            ack_key=("ac_zone", tid_up, route, AC_OP_PANEL_LOCK),
+            expected_val=lock_val,
+            wait_ack=wait_ack,
+            timeout=timeout,
+        )
+
     async def async_set_dimmer_brightness(
         self, tid: str, channel: int, level: int, *, wait_ack: bool = True, timeout: float = 3.5
     ) -> bool:
         """Keep the tested P4DC zero command. Other dimmers use AdjustRelayAct.Close."""
-        tid_up = tid.upper()
+        tid_up = normalize_tid(tid)
         val = max(0, min(100, int(level)))
         term = self.state.discovered_terminals.get(tid_up)
         is_p4dc = term is not None and term.hw_type == HW_TYPE_P4DC
@@ -798,7 +841,7 @@ class P9SClient:
         self, tid: str, channel: int, kelvin: int, *, wait_ack: bool = True, timeout: float = 3.5
     ) -> bool:
         """Control family 0x12 CCT color temperature (2700..6500K)."""
-        tid_up = tid.upper()
+        tid_up = normalize_tid(tid)
         k = max(2000, min(7000, int(kelvin)))
         frame = build_cmd10_dimmer(0, tid_up, channel, DIM_OP_CCT, k)
         return await self._send_cmd10_with_ack(
@@ -810,17 +853,78 @@ class P9SClient:
             timeout=timeout,
         )
 
+    async def async_set_dimmer_config(
+        self,
+        tid: str,
+        channel: int,
+        setting: int,
+        value: int = 0,
+        *,
+        action: int = 0,
+        wait_ack: bool = False,
+        timeout: float = 3.5,
+    ) -> bool:
+        """Family 0x12 A0-A5 settings from AdjustRelayAct."""
+        tid_up = normalize_tid(tid)
+        frame = build_cmd10_dimmer_config(
+            0, tid_up, channel, setting, value, action=action
+        )
+        return await self._send_cmd10_with_ack(tid_up, frame, wait_ack=wait_ack, timeout=timeout)
+
+    async def async_set_dimmer_period(
+        self, tid: str, channel: int, seconds: float, *, wait_ack: bool = False
+    ) -> bool:
+        """Family 0x12 AdjustRelayAct.ActionPeriodAdjust (seconds x10, A0)."""
+        scaled = int(round(float(seconds) * 10.0))
+        if not 0 <= scaled <= 0xFFFF:
+            raise ValueError("dimmer period out of range")
+        return await self.async_set_dimmer_config(
+            tid, channel, 0xA0, scaled, wait_ack=wait_ack
+        )
+
+    async def async_set_dimmer_group(
+        self,
+        tid: str,
+        group: int,
+        kind: str | int,
+        value: int,
+        *,
+        wait_ack: bool = True,
+        timeout: float = 3.5,
+    ) -> bool:
+        """Family 0x12 AB brightness / AC CCT light-group control."""
+        if isinstance(kind, str):
+            normalized = kind.strip().lower()
+            if normalized in ("brightness", "bri", "ab", "0xab"):
+                op = DIM_OP_GROUP_BRIGHTNESS
+            elif normalized in ("cct", "color_temp", "ac", "0xac"):
+                op = DIM_OP_GROUP_CCT
+            else:
+                raise ValueError(f"unsupported dimmer group kind: {kind}")
+        else:
+            op = int(kind)
+        tid_up = normalize_tid(tid)
+        frame = build_cmd10_dimmer_group(0, tid_up, group, op, value)
+        return await self._send_cmd10_with_ack(
+            tid_up,
+            frame,
+            ack_key=("dimmer_group", tid_up, group, op),
+            expected_val=value,
+            wait_ack=wait_ack,
+            timeout=timeout,
+        )
+
     async def async_set_rgbw_rgb(
         self, tid: str, route: int, r: int, g: int, b: int, *, wait_ack: bool = False, timeout: float = 3.0
     ) -> bool:
-        tid_up = tid.upper()
+        tid_up = normalize_tid(tid)
         frame = build_cmd10_rgbw(0, tid_up, route, RGBW_OP_RGB, r & 0xFF, g & 0xFF, b & 0xFF)
         return await self._send_cmd10_with_ack(tid_up, frame, wait_ack=wait_ack, timeout=timeout)
 
     async def async_set_rgbw_brightness(
         self, tid: str, route: int, level: int, *, wait_ack: bool = False, timeout: float = 3.0
     ) -> bool:
-        tid_up = tid.upper()
+        tid_up = normalize_tid(tid)
         val = 0xFF if level == 0xFF else max(0, min(100, int(level)))
         frame = build_cmd10_rgbw(0, tid_up, route, RGBW_OP_BRIGHTNESS, 0, 0, val)
         return await self._send_cmd10_with_ack(
@@ -836,7 +940,7 @@ class P9SClient:
         self, tid: str, route: int, kelvin: int, *, wait_ack: bool = False, timeout: float = 3.0
     ) -> bool:
         """Control family 0x19 RGBW 2-byte CCT over sel=0x10 (op=0x02, DATA[20..21])."""
-        tid_up = tid.upper()
+        tid_up = normalize_tid(tid)
         k = max(2000, min(7000, int(kelvin)))
         frame = build_cmd10_rgbw(0, tid_up, route, RGBW_OP_TWO_BYTE, 0, (k >> 8) & 0xFF, k & 0xFF)
         return await self._send_cmd10_with_ack(
@@ -848,10 +952,35 @@ class P9SClient:
             timeout=timeout,
         )
 
+    async def async_set_rgbw_mode(
+        self, tid: str, route: int, mode: int, *, wait_ack: bool = True, timeout: float = 3.0
+    ) -> bool:
+        """Family 0x19 AdjustColorLightAct.Scene (op=0x20)."""
+        tid_up = normalize_tid(tid)
+        if not 0 <= mode <= 255:
+            raise ValueError("RGBW mode must be a byte")
+        frame = build_cmd10_rgbw(0, tid_up, route, RGBW_OP_MODE, 0, 0, mode)
+        return await self._send_cmd10_with_ack(
+            tid_up,
+            frame,
+            ack_key=("rgbw", tid_up, route, RGBW_OP_MODE),
+            expected_val=mode,
+            wait_ack=wait_ack,
+            timeout=timeout,
+        )
+
+    async def async_set_rgbw_period(
+        self, tid: str, route: int, seconds: float, *, wait_ack: bool = False, timeout: float = 3.0
+    ) -> bool:
+        """Family 0x19 ActionPeriodAdjust (A0 00 00 <seconds*10>)."""
+        tid_up = normalize_tid(tid)
+        frame = build_cmd10_color_period(0, tid_up, route, seconds)
+        return await self._send_cmd10_with_ack(tid_up, frame, wait_ack=wait_ack, timeout=timeout)
+
     async def async_set_fresh_air(
         self, tid: str, route: int, op: int, value: int, *, wait_ack: bool = True, timeout: float = 4.0
     ) -> bool:
-        tid_up = tid.upper()
+        tid_up = normalize_tid(tid)
         frame = build_cmd10_fresh_air(0, tid_up, route, op, value)
         return await self._send_cmd10_with_ack(
             tid_up,
@@ -865,7 +994,7 @@ class P9SClient:
     async def async_set_music(
         self, tid: str, route: int, op: int, value: int, *, wait_ack: bool = False, timeout: float = 3.5
     ) -> bool:
-        tid_up = tid.upper()
+        tid_up = normalize_tid(tid)
         frame = build_cmd10_music(0, tid_up, route, op, value)
         return await self._send_cmd10_with_ack(
             tid_up,
@@ -876,17 +1005,53 @@ class P9SClient:
             timeout=timeout,
         )
 
-    async def async_set_security_cfg(
-        self, tid: str, zone: int, val16: int, *, op: int = SEC_CFG_OP_B2, wait_ack: bool = False, timeout: float = 3.5
+    async def async_set_music_tcon(
+        self,
+        tid: str,
+        route: int,
+        action: int,
+        value: int,
+        *,
+        wait_ack: bool = False,
+        timeout: float = 3.5,
     ) -> bool:
-        """Write family 0x31 security config via sel=0x0F (24B DATA, FUN_08026d48)."""
-        tid_up = tid.upper()
-        frame = build_cmd10_security_cfg(0, tid_up, zone, op, val16)
+        """Family 0x18 AudioMusicAct.ControlTcon (00 value 35 action)."""
+        tid_up = normalize_tid(tid)
+        frame = build_cmd10_music_tcon(0, tid_up, route, action, value)
         return await self._send_cmd10_with_ack(tid_up, frame, wait_ack=wait_ack, timeout=timeout)
+
+    async def async_set_music_relative_volume(
+        self, tid: str, route: int, delta: int, *, wait_ack: bool = False
+    ) -> bool:
+        """Family 0x18 AUDIO_REMOTE_VOLUME (op=0x31)."""
+        return await self.async_set_music(tid, route, MUS_OP_REMOTE, delta & 0xFF, wait_ack=wait_ack)
+
+    async def async_set_music_tone(
+        self,
+        tid: str,
+        route: int,
+        *,
+        treble: int | None = None,
+        bass: int | None = None,
+        effect: int | None = None,
+        play_mode: int | None = None,
+        wait_ack: bool = False,
+    ) -> bool:
+        """Set family 0x18 tone/effect/play-mode fields."""
+        ok = True
+        if treble is not None:
+            ok = await self.async_set_music(tid, route, MUS_OP_TREBLE, treble & 0xFF, wait_ack=wait_ack) and ok
+        if bass is not None:
+            ok = await self.async_set_music(tid, route, MUS_OP_BASS, bass & 0xFF, wait_ack=wait_ack) and ok
+        if effect is not None:
+            ok = await self.async_set_music(tid, route, MUS_OP_EFFECT, effect & 0xFF, wait_ack=wait_ack) and ok
+        if play_mode is not None:
+            ok = await self.async_set_music(tid, route, MUS_OP_PLAY_MODE, play_mode & 0xFF, wait_ack=wait_ack) and ok
+        return ok
 
     async def async_set_f1_lock(self, tid: str, *, unlock: bool) -> bool:
         """Control smart door lock via sel=0x0F, family=0x91, d18=0xD1."""
-        tid_up = tid.upper()
+        tid_up = normalize_tid(tid)
         frame = build_cmd10_f1_lock(0, tid_up, unlock=unlock)
         ok = await self._send_cmd10_with_ack(tid_up, frame, wait_ack=False)
         if ok:
@@ -895,21 +1060,385 @@ class P9SClient:
             self._notify()
         return ok
 
+    async def async_set_legacy_lock(
+        self,
+        tid: str,
+        action: int,
+        *,
+        route: int = 1,
+        wait_ack: bool = False,
+        timeout: float = 3.5,
+    ) -> bool:
+        """Family 0x22 ElectricLockAct: 0 close, 1 open, 2 emergency open,
+        3 cancel alarm, 4 setting code, 5 clear code."""
+        tid_up = normalize_tid(tid)
+        frame = build_cmd10_legacy_lock(0, tid_up, action, route=route)
+        ack_key = ("legacy_lock", tid_up, route, LOCK_OP_POWER) if action in (0, 1, 2) else None
+        if action in (4, 5):
+            # Reserve before reconnect / first bind can yield, even for fire-and-forget.
+            key = (tid_up, route)
+            if key in self._pairing:
+                raise ValueError("该通道正在对码或清码，请稍后再试")
+            self._pairing.add(key)
+            try:
+                return await self._send_cmd10_with_ack(
+                    tid_up, frame, ack_key=("lock_code", tid_up, route, 0xA0),
+                    expected_val=int(action == 4), wait_ack=wait_ack, timeout=timeout,
+                )
+            finally:
+                self._pairing.remove(key)
+        return await self._send_cmd10_with_ack(
+            tid_up,
+            frame,
+            ack_key=ack_key,
+            expected_val=action if ack_key else None,
+            wait_ack=wait_ack,
+            timeout=timeout,
+        )
+
+    async def async_set_trigger_sensor_cfg(
+        self, tid: str, route: int, setting: int, value: int | None = None, *, wait_ack: bool = False
+    ) -> bool:
+        """Family 0x31 TriggerSensorAct A2 sensitivity."""
+        tid_up = normalize_tid(tid)
+        frame = build_cmd10_trigger_sensor_cfg(0, tid_up, route, setting, value)
+        return await self._send_cmd10_with_ack(tid_up, frame, wait_ack=wait_ack)
+
+    async def async_set_quantify_sensor_cfg(
+        self, tid: str, route: int, setting: int, value: int | float | str, *, wait_ack: bool = False
+    ) -> bool:
+        """Family 0x32 QuantifySensorAct 30 associate / 31-32 thresholds / 33 calibration."""
+        tid_up = normalize_tid(tid)
+        frame = build_cmd10_quantify_sensor_cfg(0, tid_up, route, setting, value)
+        return await self._send_cmd10_with_ack(tid_up, frame, wait_ack=wait_ack)
+
+    async def async_set_power_detection_power(
+        self, tid: str, route: int, on: bool, *, wait_ack: bool = False
+    ) -> bool:
+        """Family 0x39 PowerDetectionAct Open/Close (op=0x21)."""
+        tid_up = normalize_tid(tid)
+        frame = build_cmd10_power_detection_power(0, tid_up, route, on)
+        return await self._send_cmd10_with_ack(tid_up, frame, wait_ack=wait_ack)
+
+    async def async_set_power_detection_cfg(
+        self, tid: str, route: int, setting: int, value: int, *, wait_ack: bool = False
+    ) -> bool:
+        """Family 0x39 PowerDetectionAct A0-A4 limits/action/ratio."""
+        tid_up = normalize_tid(tid)
+        frame = build_cmd10_power_detection_cfg(0, tid_up, route, setting, value)
+        return await self._send_cmd10_with_ack(tid_up, frame, wait_ack=wait_ack)
+
+    async def async_send_ir_key(
+        self, tid: str, family: int, route: int, key_num: int, action: int = 1, *, wait_ack: bool = False
+    ) -> bool:
+        """Family 0x41 infrared / 0x51 wireless Execute(1)/Learn(2)."""
+        tid_up = normalize_tid(tid)
+        frame = build_cmd10_ir_key(0, tid_up, family, route, key_num, action)
+        return await self._send_cmd10_with_ack(tid_up, frame, wait_ack=wait_ack)
+
+    async def async_send_panasonic_ir_key(
+        self, tid: str, key_index: int, action: int = 1, *, wait_ack: bool = False
+    ) -> bool:
+        """Application InfraredPanasonicAirAct: 1-based key index -> (route, key)."""
+        route, key = panasonic_ir_route_key(key_index)
+        return await self.async_send_ir_key(
+            tid, 0x41, route, key, action, wait_ack=wait_ack
+        )
+
+    async def async_set_system_base_setting(
+        self,
+        tid: str,
+        setting: int,
+        value: int = 0,
+        *,
+        route: int = 1,
+        view_type: int = 0,
+        brand: int = 0,
+        protocol: int = 0,
+        model: int = 0,
+        wait_ack: bool = False,
+        timeout: float = 3.5,
+    ) -> bool:
+        """Family 0x91 SystemBaseSetAct D1-D5/DA/DB."""
+        tid_up = normalize_tid(tid)
+        frame = build_cmd10_system_base_setting(
+            0,
+            tid_up,
+            route,
+            setting,
+            value,
+            view_type=view_type,
+            brand=brand,
+            protocol=protocol,
+            model=model,
+        )
+        ack_key = ("system_base", tid_up, route, setting) if setting in (0xD1, 0xD2, 0xD3, 0xD4, 0xD5) else None
+        return await self._send_cmd10_with_ack(
+            tid_up,
+            frame,
+            ack_key=ack_key,
+            expected_val=value if ack_key else None,
+            wait_ack=wait_ack,
+            timeout=timeout,
+        )
+
+    async def async_set_kswitch_state(
+        self,
+        tid: str,
+        route: int,
+        key_num: int,
+        value: int,
+        *,
+        selector: int = 0x10,
+        wait_ack: bool = False,
+    ) -> bool:
+        """Family 0x62 KSwitchAct PanelStateSync (selector 0x10) / PanelQuerySync (0x21)."""
+        tid_up = normalize_tid(tid)
+        frame = build_cmd10_kswitch_state(0, tid_up, route, key_num, value, selector=selector)
+        return await self._send_cmd10_with_ack(tid_up, frame, wait_ack=wait_ack)
+
+    async def async_set_kswitch_energy(
+        self, tid: str, route: int, key_num: int, kwh: float | str, *, wait_ack: bool = False
+    ) -> bool:
+        """Family 0x62 KSwitchAct.PanelEnergySync (value is kWh * 1000)."""
+        try:
+            amount = Decimal(str(kwh))
+        except InvalidOperation as err:
+            raise ValueError("invalid KSwitch energy value") from err
+        if not amount.is_finite() or not 0 <= amount <= Decimal("16777.215"):
+            raise ValueError("KSwitch energy value out of 24-bit range")
+        value = round(amount * 1000)
+        return await self.async_set_kswitch_state(
+            tid, route, key_num, value, selector=0x21, wait_ack=wait_ack
+        )
+
+    async def async_set_kswitch_setting(
+        self, tid: str, route: int, setting: int, **kwargs: object
+    ) -> bool:
+        """KSwitchSet targets a panel for A0–A2, the coordinator for A3–A5."""
+        tid = normalize_tid(tid)
+        if setting == 0xA0:
+            cmd = kwargs.get("set_cmd")
+            if cmd not in (1, 2) or not all(k in kwargs for k in ("mapping_type", "mapping_sequence", "mapping_route")):
+                raise ValueError("A0 requires set_cmd=1 or 2, mapping_type, mapping_sequence and mapping_route")
+            return await self._set_panel_mapping(
+                tid, route, int(kwargs["mapping_type"]) - 1, str(kwargs["mapping_sequence"]),
+                int(kwargs["mapping_route"]), bind=cmd == 1, wait_ack=False,
+            )
+        if setting in (0xA3, 0xA4, 0xA5):
+            # A3–A5 replace the original address with the coordinator on the wire.
+            def check_panel() -> None:
+                panel = self.state.discovered_terminals.get(tid)
+                if (panel is None or (panel.hw_type is not None and panel.hw_type not in PANEL_HW_TYPES)
+                        or (self._owns_terminal and not self._owns_terminal(tid))):
+                    raise ValueError("未发现有效面板，禁止修改网关全局设置。")
+
+            check_panel()
+            coord = await self._ensure_host_slot0_bound()
+            frame = build_cmd10_kswitch_setting(0, coord, route, setting, **kwargs)
+            await self._send_raw(frame, before_write=check_panel)
+            return True
+        frame = build_cmd10_kswitch_setting(0, tid, route, setting, **kwargs)
+        return await self._send_cmd10_with_ack(tid, frame, wait_ack=False)
+
+    @staticmethod
+    def _bound_type(value: int | str) -> int:
+        if isinstance(value, str):
+            name = value.strip().lower()
+            name = {"air": "ac", "fresh": "fresh_air"}.get(name, name)
+            value = NAME_TO_PANEL_CLIMATE_TYPE.get(name, 0) - 1
+        if value not in (0, 1, 2):
+            raise ValueError("KSwitch type must be ac, floor_heat or fresh_air")
+        return value
+
+    async def async_bind_kswitch_target(
+        self, panel_tid: str, panel_route: int, bound_type: int | str,
+        target_tid: str, target_route: int = 1, *, direct_connection: bool = False,
+        write_panel: bool = True, wait_ack: bool = False, timeout: float = 3.0,
+    ) -> bool:
+        return await self._set_panel_mapping(
+            panel_tid, panel_route, self._bound_type(bound_type), target_tid, target_route,
+            bind=True, direct=direct_connection, write_panel=write_panel,
+            wait_ack=wait_ack, timeout=timeout,
+        )
+
+    async def async_unbind_kswitch_target(
+        self, panel_tid: str, panel_route: int, bound_type: int | str = 0, *,
+        write_panel: bool = True, wait_ack: bool = False, timeout: float = 3.0,
+    ) -> bool:
+        kind = self._bound_type(bound_type)
+        binding = self.state.kswitch_bindings.get((normalize_tid(panel_tid), panel_route, kind))
+        if binding is None:
+            raise ValueError("no matching KSwitch binding")
+        return await self._set_panel_mapping(
+            panel_tid, panel_route, kind, binding.target_tid, binding.target_route,
+            bind=False, write_panel=write_panel, wait_ack=wait_ack, timeout=timeout,
+        )
+
+    def _owns_mapping(self, binding: KSwitchBinding) -> bool:
+        return self._owns_terminal is None or (
+            self._owns_terminal(binding.panel_tid) and self._owns_terminal(binding.target_tid)
+        )
+
+    def _commit_mapping(self, binding: KSwitchBinding, bind: bool) -> None:
+        if bind:
+            binding.updated_at = datetime.now().isoformat(timespec="seconds")
+            self.state.kswitch_bindings[binding.key] = binding
+        else:
+            self.state.kswitch_bindings.pop(binding.key, None)
+
+    async def _set_panel_mapping(
+        self, panel: str, route: int, kind: int, target: str, zone: int, *,
+        bind: bool, wait_ack: bool, direct: bool | None = None,
+        write_panel: bool = True, timeout: float = 3.0,
+    ) -> bool:
+        """All A0 entry points share one in-flight operation per panel slot."""
+        binding = KSwitchBinding(panel, route, kind, target, zone)
+        key = binding.key
+        if key in self._mapping_pending:
+            raise ValueError("该面板路由正在等待绑定确认")
+        old = self.state.kswitch_bindings.get(key)
+        if not bind and old and (old.target_tid, old.target_route) != (binding.target_tid, zone):
+            raise ValueError("解绑目标与当前绑定不一致")
+        # Legacy K8pro mapping alone must not turn on HA software relaying.
+        if direct is None:
+            direct = old.direct_connection if old else True
+        binding.direct_connection = direct
+        if not write_panel:
+            self._commit_mapping(binding, bind)
+            self._notify()
+            return True
+
+        frame = build_cmd10_kswitch_setting(
+            0, binding.panel_tid, route, 0xA0, set_cmd=1 if bind else 2,
+            mapping_type=kind + 1, mapping_sequence=binding.target_tid, mapping_route=zone,
+        )
+        loop = asyncio.get_running_loop()
+        result = loop.create_future()
+        pending = (binding, bind, result)
+
+        def arm() -> None:
+            if not self._owns_mapping(binding):
+                raise ValueError("绑定终端的网关归属已变更")
+            if key in self._mapping_pending or self.state.kswitch_bindings.get(key) is not old:
+                raise ValueError("面板绑定已变更，请重新确认目标")
+            self._mapping_pending[key] = pending
+
+        def expire() -> None:
+            if self._mapping_pending.get(key) is pending:
+                del self._mapping_pending[key]
+                if not result.done():
+                    result.set_result(False)
+
+        try:
+            await self._prepare_control(binding.panel_tid)
+            await self._send_raw(frame, before_write=arm)
+            # A non-blocking caller returns after TX. State still requires an echo.
+            timer = loop.call_later(timeout, expire)
+            result.add_done_callback(lambda _: timer.cancel())
+            return await result if wait_ack else True
+        except (Exception, asyncio.CancelledError):
+            expire()
+            raise
+
+    def _confirm_mapping(self, ev: dict) -> bool:
+        key = (ev["tid"], ev["route"], ev["climate_type"] - 1)
+        pending = self._mapping_pending.get(key)
+        if pending is None:
+            return False
+        binding, bind, result = pending
+        if (result.done() or ev["bound"] != bind or ev["target_tid"] != binding.target_tid
+                or ev["zone_route"] != binding.target_route):
+            return False
+        del self._mapping_pending[key]
+        if not self._owns_mapping(binding):
+            result.set_result(False)
+            return False
+        self._commit_mapping(binding, bind)
+        result.set_result(True)
+        return True
+
+    async def async_set_wall_switch(
+        self,
+        tid: str,
+        set_cmd: int,
+        category: int,
+        *,
+        device_num: int = 0,
+        device_key: int = 0,
+        switch_num: int = 0,
+        switch_act: int = 0,
+        layout: str = "write",
+        panel_id: str = "",
+        panel_num: int = 0,
+    ) -> bool:
+        """Family 0x61 WallSwitchSet write/wireless/status/setting layouts."""
+        tid_up = normalize_tid(tid)
+        frame = build_cmd10_wall_switch(
+            0,
+            tid_up,
+            set_cmd,
+            category,
+            device_num,
+            device_key,
+            switch_num,
+            switch_act,
+            layout=layout,
+            panel_id=panel_id,
+            panel_num=panel_num,
+        )
+        return await self._send_cmd10_with_ack(tid_up, frame, wait_ack=False)
+
+    async def async_set_curtain_legacy(
+        self, tid: str, route: int, action: int, *, wait_ack: bool = False
+    ) -> bool:
+        """Family 0x21 legacy motor command (0 stop, 1 open, 2 close)."""
+        tid_up = normalize_tid(tid)
+        frame = build_cmd10_curtain_legacy(0, tid_up, route, action)
+        ack_key = ("curtain", tid_up, route, 0x00)
+        return await self._send_cmd10_with_ack(
+            tid_up,
+            frame,
+            ack_key=ack_key,
+            expected_val=action,
+            wait_ack=wait_ack,
+            timeout=3.0,
+        )
+
+    async def async_set_curtain_function(
+        self, tid: str, route: int, function: int, value: int, *, wait_ack: bool = False
+    ) -> bool:
+        """Family 0x21 auxiliary/angle/tilt/position control op at d20."""
+        tid_up = normalize_tid(tid)
+        frame = build_cmd10_curtain_function(0, tid_up, route, function, value)
+        ack_key = ("curtain", tid_up, route, function)
+        return await self._send_cmd10_with_ack(
+            tid_up,
+            frame,
+            ack_key=ack_key,
+            expected_val=value,
+            wait_ack=wait_ack,
+            timeout=3.0,
+        )
+
+    async def async_set_curtain_config(
+        self, tid: str, route: int, setting: int, value: int = 0, *, wait_ack: bool = False
+    ) -> bool:
+        """Family 0x21 A0/B0/C0/D0/E0 configuration write."""
+        tid_up = normalize_tid(tid)
+        frame = build_cmd10_curtain_config(0, tid_up, route, setting, value)
+        return await self._send_cmd10_with_ack(tid_up, frame, wait_ack=wait_ack)
+
     async def async_trigger_keypad_scene(
         self, tid: str, family: int, channel: int, op: int = 0x01, param: int = 0x00
     ) -> bool:
-        tid_up = tid.upper()
+        tid_up = normalize_tid(tid)
         frame = build_cmd10_keypad_scene(0, tid_up, family, channel, op, param)
-        return await self._send_cmd10_with_ack(tid_up, frame, wait_ack=False)
-
-    async def async_set_curtain_group(self, tid: str, route: int, op: int, value: int) -> bool:
-        tid_up = tid.upper()
-        frame = build_cmd10_curtain_group(0, tid_up, route, op, value)
         return await self._send_cmd10_with_ack(tid_up, frame, wait_ack=False)
 
     async def async_query_device(self, tid: str, family: int, route: int = 1, op: int = 0) -> bool:
         """Active read-only status query (0x21 op=0x90 or 0x22/0x39/0x62 sel=0x20)."""
-        tid_up = tid.upper()
+        tid_up = normalize_tid(tid)
         frame = build_cmd10_query(0, tid_up, family, route, op)
         return await self._send_cmd10_with_ack(tid_up, frame, wait_ack=False)
 
@@ -926,33 +1455,135 @@ class P9SClient:
         d21: int = 0,
     ) -> bool:
         """Send an arbitrary 22-byte CMD 0x10 passthrough frame."""
-        tid_up = tid.upper()
+        tid_up = normalize_tid(tid)
         frame = build_cmd10_raw(0, tid_up, sel, family, route, d18, d19, d20, d21)
         return await self._send_cmd10_with_ack(tid_up, frame, wait_ack=False)
 
-    async def async_sync_time(
-        self, dt: datetime | None = None, *, source: str = "manual"
-    ) -> datetime:
-        """Send local wall time. TCP drain is not a gateway or panel acknowledgement."""
+    async def async_upload_local_pattern(
+        self,
+        pattern_num: int,
+        items: Sequence[dict[str, object]],
+        *,
+        timeout: float = 4.0,
+    ) -> int:
+        """Upload a P9S local scene table (family 0x92 writeLocalPattern).
+
+        Each item: {target_tid, route, res_type, key_num, value, delay_time?}.
+        All frames are validated before the first write.
+        """
         if not self.state.ready or self._in_discovery_window:
-            raise ConnectionError("网关正在连接或扫描总线，请稍后再校时")
+            raise ConnectionError("网关正在连接或扫描总线，请稍后再上传本地场景表")
         if not self.state.connected or self._writer is None or self._writer.is_closing():
             raise ConnectionError("P9S TCP connection is not open")
         coord_id = self.state.coord_id or self.expected_coord_id
         if not coord_id:
             raise ConnectionError("P9S coord_id is not known yet")
+        if not items or len(items) > 128:
+            raise ValueError("local pattern must contain 1..128 items")
+        writer = self._writer
+        if self._control_allowed and not self._control_allowed():
+            raise ConnectionError("当前为全局只读模式，未发送控制指令")
+        frames: list[bytes] = []
+        targets: set[str] = set()
+        total = len(items)
+        for index, item in enumerate(items, 1):
+            if not isinstance(item, dict):
+                raise ValueError("local pattern item must be a mapping")
+            try:
+                res_type = item["res_type"]
+                if isinstance(res_type, str):
+                    res_type = int(res_type, 16)
+                route = item["route"]
+                key = item["key_num"]
+                delay = item.get("delay_time", item.get("delay", 0))
+                if any(type(v) is not int for v in (route, res_type, key, delay)):
+                    raise ValueError("route, res_type, key_num and delay_time must be integers")
+                target = normalize_tid(str(item["target_tid"]))
+                targets.add(target)
+                frames.append(build_cmd10_local_pattern(
+                    0, coord_id, pattern_num, total, index, target,
+                    route, res_type, key, item["value"], delay,
+                ))
+            except (KeyError, TypeError, ValueError) as err:
+                raise ValueError(f"invalid local pattern item #{index}: {err}") from err
+
+        async with self._pattern_lock:
+            for index, frame in enumerate(frames, 1):
+                if (writer is not self._writer or not self.state.ready or self._in_discovery_window
+                        or coord_id != (self.state.coord_id or self.expected_coord_id)):
+                    raise ConnectionError("网关会话已变更，停止上传场景")
+                result = asyncio.get_running_loop().create_future()
+
+                def arm() -> None:
+                    if self._owns_terminal and not all(map(self._owns_terminal, targets)):
+                        raise ValueError("场景目标的网关归属已变更，停止上传")
+                    self._pattern_ack = (coord_id, pattern_num, total, index, result)
+
+                try:
+                    await self._send_raw(frame, before_write=arm)
+                    if not await asyncio.wait_for(result, timeout):
+                        raise ValueError(f"网关拒绝场景 {pattern_num} 的第 {index}/{total} 项")
+                except asyncio.TimeoutError as err:
+                    raise TimeoutError(f"场景 {pattern_num} 第 {index}/{total} 项未收到确认") from err
+                finally:
+                    self._pattern_ack = None
+                    if result.done() and not result.cancelled():
+                        # drain() and the reader may both fail on the same disconnect.
+                        result.exception()
+        return total
+
+    async def _sync_reported_clock(self) -> None:
+        """Respond to the latest clock report, never to a heartbeat or timer alone."""
+        if not self._clock_sync_pending:
+            return
+        if self.state.upgrading or (self._control_allowed and not self._control_allowed()):
+            self._clock_sync_pending = False
+            return
+        if self._in_discovery_window or not self.state.ready:
+            return
+        self._clock_sync_pending = False
+        try:
+            await self.async_sync_time(source="gateway_report")
+        except (OSError, ValueError) as err:
+            _LOGGER.warning("Automatic gateway time sync skipped or failed: %s", err)
+
+    async def async_sync_time(
+        self, dt: datetime | None = None, *, source: str = "manual"
+    ) -> datetime:
+        """Send local wall time. TCP drain is not a gateway or panel acknowledgement."""
+        coord_id = self.state.coord_id or self.expected_coord_id
+        prior_writes = self.state.time_sync_count
+        automatic = source == "gateway_report"
+
+        def check_clock_write() -> None:
+            if self.state.upgrading:
+                raise ConnectionError("网关正在升级，请稍后再校时")
+            if not self.state.ready or self._in_discovery_window:
+                raise ConnectionError("网关正在连接或扫描总线，请稍后再校时")
+            if not self.state.connected or self._writer is None or self._writer.is_closing():
+                raise ConnectionError("P9S TCP connection is not open")
+            # The discovery close task can race a new report or a manual write.
+            if automatic and (
+                self.state.time_sync_count != prior_writes or not self.state.gateway_clock_needs_sync
+            ):
+                raise ConnectionError("网关时钟已更新，取消排队的自动校时")
+
+        if not coord_id:
+            raise ConnectionError("P9S coord_id is not known yet")
+        check_clock_write()
         sent_at = self._local_now()
         now = sent_at if dt is None else dt
         if dt is not None and dt.tzinfo is not None:
             now = dt.astimezone(sent_at.tzinfo)
-        # Prefer a valid gateway sample. A new or uninitialized RTC gets
-        # the Ebrain-Host representation, including Sunday = 0.
-        order = self.state.gateway_year_order or "big"
-        frame = build_cmd08_time_sync(0, coord_id, now, year_order=order)
-        await self._send_raw(frame)
-        self.state.clock_sent_year_order = order
+        # Coalesce repeated uploads in one wall-clock second, not manual requests.
+        sent_iso = sent_at.isoformat(timespec="seconds")
+        if automatic and self.state.clock_sent_at == sent_iso:
+            return now
+        frame = build_cmd08_time_sync(0, coord_id, now)
+        await self._send_raw(frame, before_write=check_clock_write)
+        self.state.clock_sent_year_order = "big"
         self.state.last_time_sync_iso = now.isoformat(timespec="seconds")
-        self.state.clock_sent_at = sent_at.isoformat(timespec="seconds")
+        self.state.clock_sent_at = sent_iso
         self.state.clock_source = source
         self.state.gateway_report_after_send = False
         self.state.time_sync_count += 1
@@ -993,7 +1624,7 @@ class P9SClient:
         timeout: float = 3.0,
     ) -> bool:
         """Toggle per-K8pro screen alternating item (op=0xA1: 1=Power, 3=Temp, 4=Time)."""
-        tid_up = tid.upper()
+        tid_up = normalize_tid(tid)
         frame = build_cmd10_panel_show_item(0, tid_up, item, enabled)
         # Only the matching 0xA1 echo updates the live display state.
         confirmed = await self._send_cmd10_with_ack(
@@ -1008,6 +1639,17 @@ class P9SClient:
             raise TimeoutError("未收到面板显示设置回报，请核对面板")
         return confirmed
 
+    async def _panel_write_needs_update(self, frame: bytes, op: int) -> bool:
+        """An unconfirmed write is provisional only if no newer report arrived during drain."""
+        revision = None
+
+        def snapshot() -> None:
+            nonlocal revision
+            revision = self._panel_reports.get(op)
+
+        await self._send_raw(frame, before_write=snapshot)
+        return revision == self._panel_reports.get(op)
+
     async def async_set_panel_night_mode(
         self,
         mode: int,
@@ -1018,27 +1660,14 @@ class P9SClient:
         """Set global K8pro night/indicator display rule (op=0xA3: 0=off, 1=always, 2=night_off, 4=when_on)."""
         coord_id = await self._ensure_host_slot0_bound()
         frame = build_cmd10_panel_night_mode(0, coord_id, mode)
-        self.state.panel_global.night_mode = mode
-        self._notify()
-        if not wait_ack:
-            await self._send_raw(frame)
-            return True
-        ack_key = ("panel_global", coord_id, 1, PANEL_OP_NIGHT_MODE)
-        loop = asyncio.get_running_loop()
-        fut: asyncio.Future[bool] = loop.create_future()
-        self._pending_cmd_acks.setdefault(ack_key, []).append((mode, fut))
-        try:
-            await self._send_raw(frame)
-            try:
-                return await asyncio.wait_for(fut, timeout=timeout)
-            except asyncio.TimeoutError:
-                return False
-        finally:
-            waiters = self._pending_cmd_acks.get(ack_key)
-            if waiters:
-                self._pending_cmd_acks[ack_key] = [w for w in waiters if w[1] is not fut]
-                if not self._pending_cmd_acks[ack_key]:
-                    del self._pending_cmd_acks[ack_key]
+        if wait_ack:
+            return await self._write_with_ack(
+                frame, ("panel_global", coord_id, 1, PANEL_OP_NIGHT_MODE), mode, True, timeout
+            )
+        if await self._panel_write_needs_update(frame, PANEL_OP_NIGHT_MODE):
+            self.state.panel_global.night_mode = mode
+            self._notify()
+        return True
 
     async def async_set_panel_color(
         self,
@@ -1058,34 +1687,21 @@ class P9SClient:
             rgb7 = (max(0, min(127, int(r))), max(0, min(127, int(g))), max(0, min(127, int(b))))
         else:
             rgb7 = panel_rgb_8to7(r, g, b)
-        rgb8 = panel_rgb_7to8(*rgb7)
-        if op == PANEL_OP_BG_COLOR:
-            self.state.panel_global.bg_rgb7 = rgb7
-            self.state.panel_global.bg_rgb = rgb8
-        else:
-            self.state.panel_global.ind_rgb7 = rgb7
-            self.state.panel_global.ind_rgb = rgb8
-        self._notify()
-        if not wait_ack:
-            await self._send_raw(frame)
-            return True
-        expected_val = (rgb7[0] << 16) | (rgb7[1] << 8) | rgb7[2]
-        ack_key = ("panel_global", coord_id, 1, op)
-        loop = asyncio.get_running_loop()
-        fut: asyncio.Future[bool] = loop.create_future()
-        self._pending_cmd_acks.setdefault(ack_key, []).append((expected_val, fut))
-        try:
-            await self._send_raw(frame)
-            try:
-                return await asyncio.wait_for(fut, timeout=timeout)
-            except asyncio.TimeoutError:
-                return False
-        finally:
-            waiters = self._pending_cmd_acks.get(ack_key)
-            if waiters:
-                self._pending_cmd_acks[ack_key] = [w for w in waiters if w[1] is not fut]
-                if not self._pending_cmd_acks[ack_key]:
-                    del self._pending_cmd_acks[ack_key]
+        if wait_ack:
+            expected_val = (rgb7[0] << 16) | (rgb7[1] << 8) | rgb7[2]
+            return await self._write_with_ack(
+                frame, ("panel_global", coord_id, 1, op), expected_val, True, timeout
+            )
+        if await self._panel_write_needs_update(frame, op):
+            rgb8 = panel_rgb_7to8(*rgb7)
+            if op == PANEL_OP_BG_COLOR:
+                self.state.panel_global.bg_rgb7 = rgb7
+                self.state.panel_global.bg_rgb = rgb8
+            else:
+                self.state.panel_global.ind_rgb7 = rgb7
+                self.state.panel_global.ind_rgb = rgb8
+            self._notify()
+        return True
 
     async def _ensure_host_tid_bound(self) -> str:
         """Resolve and CMD 0x0A-bind P9S slot-0 host_tid (required by fam=0x61 gateway-level ops)."""
@@ -1113,8 +1729,8 @@ class P9SClient:
         timeout: float = 3.0,
     ) -> bool:
         """Directly bind a K8pro physical button (1..10) + gesture -> P9S flash 0x50000."""
-        panel_up = panel_tid.upper()
-        target_up = target_tid.upper()
+        panel_up = normalize_tid(panel_tid)
+        target_up = normalize_tid(target_tid) if target_tid else ""
         arg1 = 0
         arg2 = 0
         resolved_ch = 0
@@ -1185,7 +1801,7 @@ class P9SClient:
         timeout: float = 3.0,
     ) -> bool:
         """Clear a K8pro physical button (1..10) + gesture binding from P9S flash 0x50000."""
-        panel_up = panel_tid.upper()
+        panel_up = normalize_tid(panel_tid)
         frame = build_cmd10_panel_key_unbind(0, panel_up, key_num, gesture)
         self.state.panel_key_bindings.pop((panel_up, int(key_num), int(gesture)), None)
         self._notify()
@@ -1210,7 +1826,7 @@ class P9SClient:
         label: str = "",
     ) -> bool:
         """Put P9S into ~30s interactive button learning mode (press any wall key to bind)."""
-        target_up = target_tid.upper()
+        target_up = normalize_tid(target_tid) if target_tid else ""
         arg1 = 0
         arg2 = 0
         if target_type == PANEL_TARGET_SWITCH:
@@ -1285,7 +1901,7 @@ class P9SClient:
         timeout: float = 3.0,
     ) -> bool:
         """Toggle an individual K8pro button LED indicator ON/OFF (fam=0x61 sub=0x03)."""
-        panel_up = panel_tid.upper()
+        panel_up = normalize_tid(panel_tid)
         frame = build_cmd10_panel_key_led(0, panel_up, key_num, on)
         self.state.panel_key_leds[(panel_up, int(key_num))] = bool(on)
         self._notify()
@@ -1310,54 +1926,151 @@ class P9SClient:
         timeout: float = 3.0,
     ) -> bool:
         """Bind/unbind K8pro built-in LCD climate screen (AC=1/Floor=2/FreshAir=3, fam=0x62 op=0xA0)."""
-        panel_up = panel_tid.upper()
-        target_up = target_tid.upper()
-        frame = build_cmd10_panel_climate_bind(
-            0, panel_up, climate_type, target_up, route, bind=bind
-        )
-        now_iso = datetime.now().isoformat(timespec="seconds")
-        if bind:
-            self.state.panel_climate_bindings[(panel_up, int(climate_type))] = PanelClimateBinding(
-                panel_tid=panel_up,
-                climate_type=int(climate_type),
-                bound=True,
-                target_tid=target_up,
-                route=int(route),
-                updated_at=now_iso,
-            )
-        else:
-            self.state.panel_climate_bindings.pop((panel_up, int(climate_type)), None)
-        self._notify()
-        expected_val = (1 if bind else 0) | (int(route) << 8)
-        return await self._send_cmd10_with_ack(
-            panel_up,
-            frame,
-            ack_key=("panel_climate_bind", panel_up, int(climate_type), PANEL_OP_CLIMATE_BIND),
-            expected_val=expected_val,
-            wait_ack=wait_ack,
-            timeout=timeout,
+        return await self._set_panel_mapping(
+            panel_tid, 1, climate_type - 1, target_tid, route,
+            bind=bind, wait_ack=wait_ack, timeout=timeout,
         )
 
+    def _confirm_command(self, key: tuple[str, str, int, int], value: int | None) -> None:
+        # No request ID on the wire: consume only the oldest matching write.
+        for expected, fut in self._pending_cmd_acks.get(key, ()):
+            if expected == value and not fut.done():
+                fut.set_result(True)
+                break
+
     def _cancel_pending_acks(self, exc: Exception) -> None:
-        for waiters in self._pending_switch_acks.values():
-            for _, fut in waiters:
-                if not fut.done():
-                    fut.set_exception(exc)
-        self._pending_switch_acks.clear()
+        for _, _, result in self._mapping_pending.values():
+            if not result.done():
+                result.set_result(False)
+        self._mapping_pending.clear()
+        if self._pattern_ack is not None:
+            result = self._pattern_ack[-1]
+            if not result.done():
+                result.set_exception(exc)
+            self._pattern_ack = None
         for waiters in self._pending_cmd_acks.values():
             for _, fut in waiters:
                 if not fut.done():
                     fut.set_exception(exc)
         self._pending_cmd_acks.clear()
 
-    async def _bind_if_needed(self, tid: str) -> None:
-        tid_up = tid.upper()
-        if tid_up not in self._bind_terminals:
-            self._bind_terminals.append(tid_up)
-        if tid_up in self._session_bound:
+    async def _bind_if_needed(self, tid: str, *, for_control: bool = False) -> None:
+        # A second command must not overtake the first during its 0A settling time.
+        # Never keep the TCP write lock while waiting for a terminal.
+        writer = self._writer
+        async with self._bind_locks.setdefault(tid, asyncio.Lock()):
+            if writer is not self._writer or (for_control and not self.state.ready):
+                raise ConnectionError("绑定终端时网关断开，未发送控制指令")
+            if tid in self._session_bound:
+                return
+            await self._send_raw(build_cmd0a_bind(tid, 0, online=True))
+            if for_control:
+                await asyncio.sleep(0.15)
+            if writer is not self._writer or (for_control and not self.state.ready):
+                raise ConnectionError("绑定终端时网关断开，未发送控制指令")
+            self._session_bound.add(tid)
+            if tid not in self._bind_terminals:
+                self._bind_terminals.append(tid)
+
+    async def _send_mapped(self, binding: KSwitchBinding, tid: str, frame: bytes) -> None:
+        """A persisted binding may be stale, or change while a relay waits for TX."""
+        def check() -> None:
+            if (self.state.kswitch_bindings.get(binding.key) is not binding
+                    or binding.key in self._mapping_pending or not self._owns_mapping(binding)):
+                raise ValueError("面板绑定或网关归属已变更，取消转发")
+
+        check()
+        await self._prepare_control(tid)
+        await self._send_raw(frame, before_write=check)
+
+    async def _handle_kswitch_action(self, ev: dict) -> None:
+        op, val = ev["op"], ev["val"]
+        kind = (op >> 4) - 1
+        binding = self.state.kswitch_bindings.get((ev["tid"], ev["route"], kind))
+        if binding is None or binding.direct_connection or binding.key in self._mapping_pending:
             return
-        self._session_bound.add(tid_up)
-        await self._send_raw(build_cmd0a_bind(tid_up, 0, online=True))
+        tid, route = binding.target_tid, binding.target_route
+        if op in (17, 18, 19, 20):
+            if op == 17:
+                val = int(bool(val))
+            elif op == 18 and not 1 <= val <= 6:
+                return
+            elif op == 20:
+                val = max(16, min(32, val))
+            code = (AC_OP_POWER, AC_OP_MODE, AC_OP_FAN, AC_OP_TARGET_TEMP)[op - 17]
+            frame = build_cmd10_ac(0, tid, route, code, val)
+        elif op == 33:
+            # Both KSwitch and P9X-DN use 0=ON, 1=OFF.
+            if val not in (0, 1):
+                return
+            frame = build_cmd10_floor_heat(0, tid, route, FLOOR_OP_POWER, val)
+        elif op == 34:
+            frame = build_cmd10_floor_heat(0, tid, route, FLOOR_OP_TARGET_TEMP, max(5, min(35, val)) * 10)
+        elif op in (49, 50):
+            code = FA_OP_POWER if op == 49 else FA_OP_SUPPLY_FAN
+            frame = build_cmd10_fresh_air(0, tid, route, code, int(bool(val)) if op == 49 else val)
+        else:
+            return
+        await self._send_mapped(binding, tid, frame)
+
+    async def _handle_kswitch_query(self, ev: dict) -> None:
+        key = int(ev["key"])
+        kind = (key >> 4) - 1
+        if kind not in (0, 1, 2):
+            return  # 0x40 is an energy request, not a climate binding.
+        binding = self.state.kswitch_bindings.get((ev["tid"], ev["route"], kind))
+        if binding is None or binding.key in self._mapping_pending:
+            return
+        target = (binding.target_tid, binding.target_route)
+        zones = (self.state.ac_zones, self.state.floor_zones, self.state.fresh_airs)
+        zone = zones[kind].get(target)
+        if zone is None or zone.online is None:
+            return
+        value = None
+        if key in (16, 32, 48):
+            value = int(zone.online)
+        elif not zone.online:
+            return
+        elif key in (17, 33, 49) and zone.power_on is not None:
+            value = int(not zone.power_on if key == 33 else zone.power_on)
+        elif key == 18:
+            value = zone.mode
+        elif key in (19, 50):
+            value = zone.fan_speed
+        elif key in (20, 34) and zone.target_temp_c is not None:
+            value = round(zone.target_temp_c * (10 if key == 34 else 1))
+        if value is not None and value >= 0:
+            frame = build_cmd10_kswitch_state(0, ev["tid"], ev["route"], key, value, selector=0x21)
+            await self._send_mapped(binding, binding.panel_tid, frame)
+
+    async def _sync_kswitch_feedback(self, ev: dict) -> None:
+        """Mirror raw device values, including inverted floor power and tenths."""
+        kind, keys = _PANEL_FEEDBACK[ev["type"]]
+        key = keys.get(ev["op"])
+        online_key = (kind + 1) << 4
+        updates = []
+        if key == online_key:
+            if ev["was_online"] != bool(ev["val"]):
+                updates.append((online_key, int(bool(ev["val"]))))
+        else:
+            if ev["was_online"] is False:
+                updates.append((online_key, 1))
+            if key is not None:
+                updates.append((key, ev["val"]))
+        for binding in tuple(self.state.kswitch_bindings.values()):
+            if (binding.direct_connection or binding.bound_type != kind
+                    or binding.target_tid != ev["tid"] or binding.target_route != ev["route"]
+                    or binding.key in self._mapping_pending):
+                continue
+            try:
+                for key, value in updates:
+                    frame = build_cmd10_kswitch_state(
+                        0, binding.panel_tid, binding.panel_route, key, value, selector=0x10
+                    )
+                    await self._send_mapped(binding, binding.panel_tid, frame)
+            except ValueError as err:
+                # One stale mapping must not stop updates to the other panels.
+                _LOGGER.debug("Skipping KSwitch feedback: %s", err)
 
     async def _handle_frame(self, frame: Frame5A) -> list[dict]:
         session = self._hb_session
@@ -1470,60 +2183,67 @@ class P9SClient:
                     await self._bind_if_needed(ev["tid"])
                 except Exception as err:  # noqa: BLE001
                     _LOGGER.debug("Failed auto-binding discovered tid %s: %s", ev["tid"], err)
+            elif ev.get("type") == "local_pattern_ack" and self._pattern_ack is not None:
+                pending = self._pattern_ack
+                if pending[:4] == (ev["tid"], ev["route"], ev["total"], ev["index"]) and not pending[-1].done():
+                    pending[-1].set_result(ev["ok"])
             elif ev.get("type") == "time_request":
-                # Keep gateway samples for diagnostics without writing the clock.
                 self.state.record_gateway_clock(self._local_now())
+                # Only the latest report in this session can trigger a deferred write.
+                self._clock_sync_pending = (
+                    ev["tid"] == self.state.coord_id
+                    and (not self.expected_coord_id or ev["tid"] == self.expected_coord_id)
+                    and self.state.gateway_clock_needs_sync
+                )
+                await self._sync_reported_clock()
             elif ev.get("type") == "switch":
-                key = (ev["tid"], ev["channel"])
-                actual_on = bool(ev["on"])
-                waiters = self._pending_switch_acks.get(key)
-                if waiters:
-                    remaining = []
-                    for expected_on, fut in waiters:
-                        if not fut.done():
-                            if actual_on == expected_on:
-                                fut.set_result(True)
-                            else:
-                                remaining.append((expected_on, fut))
-                    if remaining:
-                        self._pending_switch_acks[key] = remaining
-                    else:
-                        del self._pending_switch_acks[key]
+                self._confirm_command(("switch", ev["tid"], ev["channel"], 0), int(ev["on"]))
+            elif ev.get("type") == "panel_climate_bind":
+                if not self._confirm_mapping(ev):
+                    continue
+            elif ev["type"] in ("kswitch_action", "kswitch_query"):
+                if self.state.ready and (not self._control_allowed or self._control_allowed()):
+                    try:
+                        if ev["type"] == "kswitch_action":
+                            await self._handle_kswitch_action(ev)
+                        else:
+                            await self._handle_kswitch_query(ev)
+                    except (OSError, ValueError) as err:
+                        _LOGGER.warning("KSwitch %s failed: %s", ev["type"], err)
             elif ev.get("type") in (
                 "ac_zone",
                 "floor_zone",
                 "curtain",
                 "dimmer",
+                "dimmer_group",
                 "rgbw",
                 "fresh_air",
                 "music",
+                "legacy_lock",
+                "lock_code",
+                "system_base",
                 "panel_display",
                 "panel_global",
                 "panel_key_bind",
                 "panel_key_learn",
                 "panel_key_led",
-                "panel_climate_bind",
             ):
+                if ev["type"] == "panel_global":
+                    op = ev["op"]
+                    self._panel_reports[op] = self._panel_reports.get(op, 0) + 1
                 ack_tid = (
                     (self.state.coord_id or self.expected_coord_id or ev["tid"])
                     if ev.get("type") == "panel_global"
                     else ev["tid"]
                 )
                 ack_key = (ev["type"], ack_tid, ev["route"], ev["op"])
-                actual_val = ev.get("val")
-                waiters = self._pending_cmd_acks.get(ack_key)
-                if waiters and actual_val is not None:
-                    remaining_cmd = []
-                    for expected_val, fut in waiters:
-                        if not fut.done():
-                            if actual_val == expected_val:
-                                fut.set_result(True)
-                            else:
-                                remaining_cmd.append((expected_val, fut))
-                    if remaining_cmd:
-                        self._pending_cmd_acks[ack_key] = remaining_cmd
-                    else:
-                        del self._pending_cmd_acks[ack_key]
+                self._confirm_command(ack_key, ev.get("val"))
+            if (ev["type"] in _PANEL_FEEDBACK and self.state.kswitch_bindings
+                    and self.state.ready and (not self._control_allowed or self._control_allowed())):
+                try:
+                    await self._sync_kswitch_feedback(ev)
+                except OSError as err:
+                    _LOGGER.warning("KSwitch feedback sync failed: %s", err)
             self._emit_event(ev)
         if events or self.state.px_revision != px_revision:
             self._notify()
@@ -1630,11 +2350,17 @@ class P9SClient:
             timeout=5.0,
         )
         self._writer = writer
+        self.state.upgrading = False
+        self._clock_sync_pending = False
         session = self._hb_session = _HeartbeatSession(monotonic(), mode=self._heartbeat_mode)
         self._last_heartbeat = None
         self._last_live_signal = None
         self._session_bound.clear()
+        self._bind_locks.clear()
         self.state.ac_session_routes.clear()
+        for zones in (self.state.ac_zones, self.state.floor_zones, self.state.fresh_airs):
+            for zone in zones.values():
+                zone.online = None
         self._session_was_ready = False
         self.state.connected = True
         self.state.ready = False
@@ -1671,6 +2397,9 @@ class P9SClient:
             if scan is not None:
                 scan.finish(interrupted=discovery_opened)
                 self._notify()
+            # A gateway may report only once during login. Use fresh HA time
+            # after closing discovery, never a timestamp cached during the scan.
+            await self._sync_reported_clock()
 
         try:
             # Step 1: CMD 0x02 auth challenge -> wait CMD 0x03
